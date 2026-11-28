@@ -2,18 +2,19 @@
 """Binance Crypto Day Trader - Virtual Office Server & Autonomous Trading Floor.
 Standard library only: http.server, threading, urllib.request, json, time, os, sys, subprocess, webbrowser.
 
-Upgraded with Gemini 4 Hydrogen architectural recommendations:
-  - SQLite WAL persistent store via TradingDB (atomic transactions, zero race conditions)
-  - Persistent HTTPS client with connection reuse (eliminates repetitive TLS handshakes)
-  - Decoupled macro worker for low-frequency agents (@analyst, @whale, @news)
-  - Strict position sizing integration via trader-budget/size.py
-  - Automatic JSON export mirror for zero-downtime backward compatibility
+Phase 1 Hardening & Contract Unification:
+  - Unified entry trigger contract (`status == "triggered"` OR legacy `is_triggered`)
+  - Unified `orders.json` list schema with refusal propagation
+  - SQLite WAL unidirectional idempotent sync (no Split-Brain, no trade duplication, WAL checkpointing)
+  - 12-factor env var credential override (`BINANCE_API_KEY`, `BINANCE_API_SECRET`)
+  - Localhost-restricted CORS + ephemeral session CSRF token on all POST endpoints
 """
 
+import hmac
 import http.client
 import json
-import math
 import os
+import secrets
 import ssl
 import subprocess
 import sys
@@ -23,74 +24,13 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 PORT = 8766
+SESSION_CSRF_TOKEN = secrets.token_hex(24)
 
-# Importar capa de persistencia SQLite WAL
 from trader.db import TradingDB
-
-# Importar calculadora estricta de riesgo
-sys.path.insert(0, os.path.join(BASE_DIR, "trader-budget"))
-try:
-    import size as budget_sizer
-except Exception:
-    budget_sizer = None
-
-
-class PersistentHTTPClient:
-    """Cliente HTTPS thread-safe con Keep-Alive para consultas de alta frecuencia."""
-
-    def __init__(self, host="api.binance.com", timeout=5.0):
-        self.host = host
-        self.timeout = timeout
-        self._lock = threading.Lock()
-        self._ssl_ctx = ssl.create_default_context()
-        self._conn = None
-
-    def _ensure_conn(self):
-        if self._conn is None:
-            self._conn = http.client.HTTPSConnection(
-                self.host, timeout=self.timeout, context=self._ssl_ctx
-            )
-        return self._conn
-
-    def _reset_conn(self):
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
-
-    def get_json(self, path, params=None):
-        query = f"?{urllib.parse.urlencode(params)}" if params else ""
-        full_path = f"{path}{query}"
-        headers = {
-            "User-Agent": "Criptodaytrader-PersistentEngine/2.0",
-            "Connection": "keep-alive",
-            "Accept": "application/json",
-        }
-        with self._lock:
-            for attempt in range(2):
-                try:
-                    conn = self._ensure_conn()
-                    conn.request("GET", full_path, headers=headers)
-                    resp = conn.getresponse()
-                    raw = resp.read()
-                    if resp.status >= 400:
-                        raise RuntimeError(f"HTTP {resp.status}: {raw.decode('utf-8', 'ignore')}")
-                    return json.loads(raw.decode("utf-8"))
-                except Exception as exc:
-                    self._reset_conn()
-                    if attempt == 1:
-                        raise RuntimeError(f"Fallo conexión persistente {self.host}: {exc}") from exc
-
-    def close(self):
-        with self._lock:
-            self._reset_conn()
 
 
 def read_json_safe(path):
@@ -103,11 +43,21 @@ def read_json_safe(path):
         return None
 
 
-def write_json_safe(path, data):
-    temp_path = path + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(temp_path, path)
+def evaluate_entry_triggered(entry):
+    """Evalúa el contrato unificado de entrada (status == 'triggered' o legado is_triggered)."""
+    if not isinstance(entry, dict):
+        return False
+    return (str(entry.get("status", "")).lower() == "triggered") or bool(entry.get("is_triggered", False))
+
+
+def load_runtime_config():
+    """Carga config.json y prioriza secretos desde variables de entorno."""
+    cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
+    if os.environ.get("BINANCE_API_KEY"):
+        cfg["binance_api_key"] = os.environ["BINANCE_API_KEY"].strip()
+    if os.environ.get("BINANCE_API_SECRET"):
+        cfg["binance_api_secret"] = os.environ["BINANCE_API_SECRET"].strip()
+    return cfg
 
 
 def check_binance_connectivity():
@@ -188,8 +138,8 @@ def run_agent_script(agent_id, custom_args=None):
 
 class AutonomousTradingEngine:
     """
-    Motor Autónomo de Day Trading respaldado por SQLite WAL, Persistent HTTP
-    y Desacople de Agentes Macro/Intradía.
+    Motor Autónomo de Day Trading respaldado por SQLite WAL (idempotente)
+    y desacople de agentes macro/intradía.
     """
 
     def __init__(self, cycle_interval=25):
@@ -203,32 +153,28 @@ class AutonomousTradingEngine:
         self._thread = None
         self._macro_thread = None
 
-        # Base de Datos SQLite WAL
         self.db = TradingDB(os.path.join(TRADER_DIR, "trading.db"))
-        # Importar datos iniciales existentes si la DB está fresca
-        self._init_db_sync()
-
-        # Cliente HTTP persistente
-        self.http = PersistentHTTPClient(host="api.binance.com", timeout=5.0)
-
+        self.sync_db_from_json()
         self._seed_initial_logs()
 
-    def _init_db_sync(self):
+    def sync_db_from_json(self):
+        """Ingesta unidireccional e idempotente de archivos JSON autoritativos hacia SQLite WAL."""
         try:
             self.db.import_from_json(
                 positions_path=os.path.join(TRADER_DIR, "portfolio.json"),
                 watchlist_path=os.path.join(TRADER_DIR, "watchlist.json"),
                 history_path=os.path.join(TRADER_DIR, "trade_history.json"),
                 config_path=os.path.join(TRADER_DIR, "config.json"),
+                sync_positions_exact=True,
             )
         except Exception as e:
-            print(f"[engine] Error en sync inicial DB: {e}")
+            print(f"[engine] Error sincronizando DB desde JSON: {e}")
 
     def _seed_initial_logs(self):
         now_utc = time.strftime("%H:%M:%S UTC", time.gmtime())
         self.logs = [
-            {"time": now_utc, "agent": "@engine", "msg": "Motor Autónomo v2.0 (SQLite WAL + Keep-Alive) iniciado.", "level": "success"},
-            {"time": now_utc, "agent": "@scanner", "msg": "Binance 24h ticker scan activo en 9 pares USDT. Líder detectado: ETHUSDT.", "level": "info"},
+            {"time": now_utc, "agent": "@engine", "msg": "Motor Autónomo v2.1 (SQLite WAL + Contratos Unificados) iniciado.", "level": "success"},
+            {"time": now_utc, "agent": "@scanner", "msg": "Binance 24h ticker scan activo en pares USDT.", "level": "info"},
             {"time": now_utc, "agent": "@exit", "msg": "Plan de salida estructurado: Bracket OCO con ratio R:R >= 1.50R.", "level": "info"},
             {"time": now_utc, "agent": "@risk", "msg": "Auditoría de 10 reglas de riesgo activa. Capital 100% resguardado.", "level": "info"}
         ]
@@ -246,7 +192,6 @@ class AutonomousTradingEngine:
             if len(self.logs) > 60:
                 self.logs.pop()
 
-        # Guardar en SQLite WAL atómicamente
         try:
             self.db.log_event(level.upper(), agent, "LOG", msg)
         except Exception:
@@ -273,13 +218,12 @@ class AutonomousTradingEngine:
             self._thread = threading.Thread(target=self._run_loop, daemon=True)
             self._thread.start()
 
-        # Iniciar worker macro de baja frecuencia desacoplado (cada 1 hora)
         if self._macro_thread is None or not self._macro_thread.is_alive():
             self._macro_thread = threading.Thread(target=self._macro_loop, daemon=True)
             self._macro_thread.start()
 
     def _macro_loop(self):
-        """Ejecuta agentes macro/fundamentales de baja frecuencia sin bloquear el loop rápido."""
+        """Ejecuta agentes macro/fundamentales de baja frecuencia guardando contexto solo en SQLite."""
         while True:
             try:
                 self.log("@news", "Actualizando catalizadores y noticias de mercado en segundo plano...", "info")
@@ -290,7 +234,7 @@ class AutonomousTradingEngine:
                 self.db.set_config("macro_regime", "RISK_ON")
             except Exception as e:
                 self.log("@news", f"Aviso macro: {e}", "warning")
-            time.sleep(3600)  # Cada 1 hora
+            time.sleep(3600)
 
     def _run_loop(self):
         time.sleep(2)
@@ -306,114 +250,118 @@ class AutonomousTradingEngine:
         self.cycle_count += 1
         self.is_cycling = True
 
-        # 1. Comprobación de conectividad real
-        if not check_binance_connectivity():
-            self.status_message = "DESCONECTADO DE BINANCE (Sin Internet o API inalcanzable)"
-            self.log("@engine", "⚠️ Desconectado de Binance API. Operaciones pausadas por seguridad.", "danger")
-            self.is_cycling = False
-            return
-
-        self.status_message = "Vigilando mercado en vivo (Binance Spot)"
-
-        # 2. Monitoreo de posiciones abiertas y alertas automáticas (SQLite WAL)
-        positions = self.db.get_positions()
-        if positions:
-            for pos in positions:
-                sym = pos.get("symbol", "")
-                qty = pos.get("qty", 0)
-                entry_p = pos.get("entry_price", 0)
-                self.log("@alerts", f"Monitoreando posición abierta en {sym} ({qty} @ ${entry_p}). Verificando SL/TP...", "info")
-
-            run_agent_script("alerts", custom_args=["check", "--auto-flatten"])
-            # Re-leer de SQLite WAL tras posible cierre
-            positions = self.db.get_positions()
-
-        # 3. Respetar límite de posiciones simultáneas
-        cfg = self.db.get_config("config", read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {})
-        max_positions = int(cfg.get("max_positions", 1))
-
-        if len(positions) >= max_positions:
-            pos = positions[0]
-            sym = pos.get("symbol")
-            entry_p = pos.get("entry_price")
-            self.status_message = f"OPERANDO POSICIÓN: {sym} en cartera (Entrada: ${entry_p})"
-            self.is_cycling = False
-            return
-
-        # 4. Escaneo del mercado
-        run_agent_script("scanner")
-        watchlist_items = self.db.get_watchlist()
-        if not watchlist_items:
-            watchlist = read_json_safe(os.path.join(TRADER_DIR, "watchlist.json")) or {}
-            watchlist_items = watchlist.get("hits", [])
-            if watchlist_items:
-                self.db.save_watchlist(watchlist_items)
-
-        if not watchlist_items:
-            self.log("@scanner", "Escaneo finalizado sin candidatos que superen el filtro de volumen $5M USDT.", "warning")
-            self.is_cycling = False
-            return
-
-        top_hit = watchlist_items[0]
-        candidate = top_hit.get("symbol")
-        score = top_hit.get("score", 0)
-        chg = top_hit.get("change_24h_pct", top_hit.get("change_24h", 0))
-        price = top_hit.get("price", top_hit.get("last_price", 0))
-        self.log("@scanner", f"Candidato líder seleccionado: {candidate} (Precio: ${price}, 24h: {chg:+}%, Score: {score}/100).", "success")
-
-        # 5. Generar plan de salida / R:R con trader-exit
-        run_agent_script("exit", custom_args=["plan", "--symbol", candidate, "-w"])
-        plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
-        rr = plan.get("reward_risk", 0)
-        stop_p = plan.get("stop", 0)
-        target_p = plan.get("target", 0)
-        self.log("@exit", f"Plan de salida estructurado para {candidate}: Stop ${stop_p} | Target ${target_p} (R:R {rr:.2f}R).", "info")
-
-        # 6. Evaluar gatillo de entrada con trader-entry
-        run_agent_script("entry", custom_args=["check", "--symbol", candidate, "-w", "--interval", "5m"])
-        entry = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
-        is_triggered = entry.get("is_triggered", False)
-        reason = entry.get("reason", "Condición técnica en espera")
-
-        self.log("@entry", f"Gatillo 5m en {candidate}: {'CONFIRMADO ✅' if is_triggered else 'EN ESPERA ⏳'} ({reason}).", "success" if is_triggered else "info")
-
-        # 7. Dimensionar posición con trader-budget (Cálculo estricto Hydrogen)
-        run_agent_script("budget", custom_args=["--write"])
-        orders_doc = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
-        order_list = orders_doc.get("orders", [])
-        order_info = order_list[0] if order_list else orders_doc
-        order_qty = order_info.get("qty", 0)
-        order_notional = order_info.get("notional", 0)
-        self.log("@budget", f"Tamaño de orden calculado para {candidate}: {order_qty} (~${order_notional:.2f} USDT).", "info")
-
-        # 8. Auditoría exhaustiva de 10 reglas con trader-risk
-        run_agent_script("risk")
-        risk_doc = read_json_safe(os.path.join(TRADER_DIR, "risk.json")) or {}
-        overall_risk = risk_doc.get("overall", "BLOCK")
-
-        if overall_risk == "PASS" and is_triggered:
-            self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada.", "success")
-            self.log("@broker", f"🚀 Ejecutando compra Paper Trading para {candidate} ({order_qty} a ~${price})...", "warning")
-            ok, out = run_agent_script("broker", custom_args=["execute"])
-            run_agent_script("reporter", custom_args=["summary"])
-            self.log("@broker", f"✅ Compra completada en Paper Trading para {candidate}. Protegida con Stop ${stop_p} y Take-Profit ${target_p}.", "success")
-        else:
-            block_reasons = []
-            for r in risk_doc.get("results", []):
-                block_reasons.extend(r.get("reasons", []))
-            summary_reason = block_reasons[0] if block_reasons else ("Esperando ruptura técnica de volumen" if not is_triggered else "Filtro de riesgo")
-            self.log("@risk", f"Centinela {candidate}: Gatillo={'SI' if is_triggered else 'NO'}, Riesgo={overall_risk}. Motivo: {summary_reason}. Capital protegido.", "info")
-
-        # 9. Espejar a JSON de forma atómica para retrocompatibilidad total
         try:
-            self.db.export_to_json(TRADER_DIR)
-        except Exception:
-            pass
+            # 1. Comprobación de conectividad real
+            if not check_binance_connectivity():
+                self.status_message = "DESCONECTADO DE BINANCE (Sin Internet o API inalcanzable)"
+                self.log("@engine", "⚠️ Desconectado de Binance API. Operaciones pausadas por seguridad.", "danger")
+                return
 
-        self.is_cycling = False
+            self.status_message = "Vigilando mercado en vivo (Binance Spot)"
+
+            # 2. Monitoreo de posiciones abiertas y auto-flatten
+            self.sync_db_from_json()
+            positions = self.db.get_positions()
+            if positions:
+                for pos in positions:
+                    sym = pos.get("symbol", "")
+                    qty = pos.get("qty", 0)
+                    entry_p = pos.get("entry_price", 0)
+                    self.log("@alerts", f"Monitoreando posición abierta en {sym} ({qty} @ ${entry_p}). Verificando SL/TP...", "info")
+
+                run_agent_script("alerts", custom_args=["check", "--auto-flatten"])
+                self.sync_db_from_json()
+                positions = self.db.get_positions()
+
+            # 3. Límite de posiciones simultáneas
+            cfg = load_runtime_config()
+            max_positions = int(cfg.get("max_positions", 1))
+
+            if len(positions) >= max_positions:
+                pos = positions[0]
+                sym = pos.get("symbol")
+                entry_p = pos.get("entry_price")
+                self.status_message = f"OPERANDO POSICIÓN: {sym} en cartera (Entrada: ${entry_p})"
+                return
+
+            # 4. Escaneo del mercado
+            run_agent_script("scanner")
+            self.sync_db_from_json()
+            watchlist_items = self.db.get_watchlist()
+
+            if not watchlist_items:
+                self.log("@scanner", "Escaneo finalizado sin candidatos que superen el filtro de volumen $5M USDT.", "warning")
+                return
+
+            top_hit = watchlist_items[0]
+            candidate = top_hit.get("symbol")
+            score = top_hit.get("score", 0)
+            chg = top_hit.get("change_24h_pct", 0)
+            price = top_hit.get("price", top_hit.get("last_price", 0))
+            self.log("@scanner", f"Candidato líder seleccionado: {candidate} (Precio: ${price}, 24h: {chg:+}%, Score: {score}/100).", "success")
+
+            # 5. Generar plan de salida / R:R con trader-exit
+            run_agent_script("exit", custom_args=["plan", "--symbol", candidate, "-w"])
+            plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
+            rr = plan.get("reward_risk", 0)
+            stop_p = plan.get("stop", 0)
+            target_p = plan.get("target", 0)
+            self.log("@exit", f"Plan de salida estructurado para {candidate}: Stop ${stop_p} | Target ${target_p} (R:R {rr:.2f}R).", "info")
+
+            # 6. Evaluar gatillo de entrada con contrato unificado (`status == "triggered"`)
+            run_agent_script("entry", custom_args=["check", "--symbol", candidate, "-w", "--interval", "5m"])
+            entry = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
+            is_triggered = evaluate_entry_triggered(entry)
+            reason = entry.get("reason", "Condición técnica en espera")
+
+            self.log("@entry", f"Gatillo 5m en {candidate}: {'CONFIRMADO ✅' if is_triggered else 'EN ESPERA ⏳'} ({reason}).", "success" if is_triggered else "info")
+
+            # 7. Dimensionar posición con trader-budget
+            run_agent_script("budget", custom_args=["--write"])
+            orders_doc = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
+            order_list = orders_doc.get("orders", []) if isinstance(orders_doc, dict) else []
+            if not order_list:
+                refusal = orders_doc.get("refusal", "Orden rechazada por restricciones de sizing.")
+                self.log("@budget", f"Sizing detenido para {candidate}: {refusal}", "warning")
+                return
+
+            order_info = order_list[0]
+            order_qty = order_info.get("qty", 0)
+            order_notional = float(order_info.get("notional", 0))
+            self.log("@budget", f"Tamaño de orden calculado para {candidate}: {order_qty} (~${order_notional:.2f} USDT).", "info")
+
+            # 8. Auditoría exhaustiva de 10 reglas con trader-risk
+            run_agent_script("risk")
+            risk_doc = read_json_safe(os.path.join(TRADER_DIR, "risk.json")) or {}
+            overall_risk = risk_doc.get("overall", "BLOCK")
+
+            if overall_risk == "PASS" and is_triggered:
+                self.log("@risk", f"Auditoría de 10 reglas aprobada (PASS) para {candidate}. Orden autorizada.", "success")
+                self.log("@broker", f"🚀 Ejecutando compra Paper Trading para {candidate} ({order_qty} a ~${price})...", "warning")
+                ok, out = run_agent_script("broker", custom_args=["execute"])
+                if ok:
+                    run_agent_script("reporter", custom_args=["summary"])
+                    self.sync_db_from_json()
+                    self.log("@broker", f"✅ Compra completada para {candidate}. Protegida con Stop ${stop_p} y Take-Profit ${target_p}.", "success")
+                else:
+                    self.log("@broker", f"⚠️ Error ejecutando orden en broker para {candidate}: {out}", "danger")
+            else:
+                block_reasons = []
+                for r in risk_doc.get("results", []):
+                    block_reasons.extend(r.get("reasons", []))
+                summary_reason = block_reasons[0] if block_reasons else ("Esperando ruptura técnica de volumen" if not is_triggered else "Filtro de riesgo")
+                self.log("@risk", f"Centinela {candidate}: Gatillo={'SI' if is_triggered else 'NO'}, Riesgo={overall_risk}. Motivo: {summary_reason}. Capital protegido.", "info")
+
+            # 9. Mantenimiento periódico de SQLite WAL
+            if self.cycle_count % 20 == 0:
+                try:
+                    self.db.prune_and_checkpoint(keep_logs=1000)
+                except Exception:
+                    pass
+        finally:
+            self.is_cycling = False
 
 
-# Instancia global del motor
 engine = AutonomousTradingEngine()
 
 
@@ -428,12 +376,30 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
                 return target
         return super().translate_path(path)
 
+    def _allowed_origin(self):
+        origin = self.headers.get("Origin")
+        if origin in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            return origin
+        return None
+
+    def _verify_post_security(self):
+        origin = self.headers.get("Origin")
+        if origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+            return False, "Origen HTTP no autorizado."
+        token = self.headers.get("X-CSRF-Token", "")
+        if not hmac.compare_digest(token, SESSION_CSRF_TOKEN):
+            return False, "Token CSRF inválido o faltante."
+        return True, ""
+
     def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allowed = self._allowed_origin()
+        if allowed:
+            self.send_header("Access-Control-Allow-Origin", allowed)
+            self.send_header("Vary", "Origin")
         self.end_headers()
         self.wfile.write(body)
 
@@ -443,8 +409,11 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
         if url_path == "/" or url_path == "/index.html":
             html_path = os.path.join(BASE_DIR, "virtual_office.html")
             if os.path.exists(html_path):
-                with open(html_path, "rb") as f:
-                    content = f.read()
+                with open(html_path, "r", encoding="utf-8") as f:
+                    html_text = f.read()
+                csrf_meta = f'  <meta name="csrf-token" content="{SESSION_CSRF_TOKEN}">\n</head>'
+                html_text = html_text.replace("</head>", csrf_meta, 1)
+                content = html_text.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(content)))
@@ -460,11 +429,11 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             is_connected = check_binance_connectivity()
             tickers = fetch_binance_tickers() if is_connected else []
 
-            # Leer desde SQLite WAL de forma atómica
             summary = engine.db.get_portfolio_summary()
             positions = engine.db.get_positions()
             watchlist = engine.db.get_watchlist()
-            cfg = read_json_safe(os.path.join(TRADER_DIR, "config.json")) or {}
+            cfg = load_runtime_config()
+            safe_cfg = {k: v for k, v in cfg.items() if "secret" not in k.lower() and "key" not in k.lower()}
             history = read_json_safe(os.path.join(TRADER_DIR, "trade_history.json")) or []
 
             active_pair = "BTCUSDT"
@@ -483,7 +452,6 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             budget = cfg.get("budget", 100.0)
             cash = summary.get("available_cash", budget)
 
-            # Enriquecer posiciones abiertas con precio en vivo de Binance y PnL dinámico
             for pos in positions:
                 sym = pos.get("symbol")
                 for t in tickers:
@@ -510,7 +478,7 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
                 "currency": cfg.get("currency", "USDT"),
                 "active_pair": active_pair,
                 "active_price": active_price,
-                "config": cfg,
+                "config": safe_cfg,
                 "portfolio": {"cash": cash, "positions": positions},
                 "positions": positions,
                 "watchlist": {"hits": watchlist},
@@ -531,6 +499,11 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        ok_sec, err_msg = self._verify_post_security()
+        if not ok_sec:
+            self.send_json({"ok": False, "msg": err_msg}, status=403)
+            return
+
         url_path = urllib.parse.urlparse(self.path).path
 
         if url_path == "/api/toggle-autonomous":
@@ -552,8 +525,9 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             except Exception:
                 body = {}
             agent_id = body.get("agent")
-            if not agent_id:
-                self.send_json({"ok": False, "msg": "Falta el campo 'agent' en la petición."}, 400)
+            allowed_agents = {"scanner", "news", "whale", "analyst", "entry", "exit", "timemachine", "budget", "risk", "broker", "alerts", "reporter"}
+            if not agent_id or agent_id not in allowed_agents:
+                self.send_json({"ok": False, "msg": "Agente inválido en la petición."}, 400)
                 return
 
             def _task():

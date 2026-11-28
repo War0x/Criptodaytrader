@@ -1,4 +1,8 @@
 {
-  "positions": [],
-  "cash": 100.0
+  "cash": 99.5,
+  "portfolio_value": 99.5,
+  "currency": "USDT",
+  "mode": "PAPER TRADING",
+  "exchange": "binance",
+  "positions": []
 }

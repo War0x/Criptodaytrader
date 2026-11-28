@@ -16,15 +16,20 @@ import http.client
 import importlib
 import json
 import os
+import re
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
+from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+
+from trader.db import TradingDB
 
 # Dynamically import hyphenated modules
 scan_mod = importlib.import_module("trader-scanner.scan")
@@ -536,6 +541,115 @@ class TestVirtualOfficeServer(unittest.TestCase):
         self.assertTrue(data.get("ok"))
         self.assertIn("tickers", data)
         conn.close()
+
+    def test_office_post_csrf_protection(self):
+        """Verify CSRF meta token injection and HTTP 403 enforcement on unauthenticated POST."""
+        prev_state = office_mod.engine.is_running
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            html_body = resp.read().decode("utf-8")
+            match = re.search(r'<meta name="csrf-token" content="([^"]+)"', html_body)
+            self.assertIsNotNone(match, "Expected CSRF meta token in root HTML")
+            csrf_token = match.group(1)
+
+            conn.request("POST", "/api/toggle-autonomous", body=b"{}", headers={"Content-Type": "application/json"})
+            r_no_tok = conn.getresponse()
+            r_no_tok.read()
+            self.assertEqual(r_no_tok.status, 403)
+
+            conn.request(
+                "POST",
+                "/api/toggle-autonomous",
+                body=b"{}",
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example", "X-CSRF-Token": csrf_token},
+            )
+            r_bad_origin = conn.getresponse()
+            r_bad_origin.read()
+            self.assertEqual(r_bad_origin.status, 403)
+
+            conn.request(
+                "POST",
+                "/api/toggle-autonomous",
+                body=json.dumps({"enable": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": csrf_token},
+            )
+            r_ok = conn.getresponse()
+            payload = json.loads(r_ok.read().decode("utf-8"))
+            self.assertEqual(r_ok.status, 200)
+            self.assertTrue(payload.get("ok"))
+            self.assertFalse(payload.get("autonomous"))
+            conn.close()
+        finally:
+            office_mod.engine.is_running = prev_state
+
+    def test_office_status_redacts_secrets(self):
+        """Verify /api/status excludes API keys and secrets from config payload."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/status")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read().decode("utf-8"))
+        cfg = data.get("config", {})
+        self.assertNotIn("binance_api_key", cfg)
+        self.assertNotIn("binance_api_secret", cfg)
+        conn.close()
+
+
+class TestPhase1Hardening(unittest.TestCase):
+    """9. Phase 1 regressions: SQLite idempotency, WAL checkpoint, and unified contracts."""
+
+    def test_entry_trigger_contract_unification(self):
+        self.assertTrue(office_mod.evaluate_entry_triggered({"status": "triggered"}))
+        self.assertFalse(office_mod.evaluate_entry_triggered({"status": "waiting"}))
+        self.assertTrue(office_mod.evaluate_entry_triggered({"is_triggered": True}))
+        self.assertFalse(office_mod.evaluate_entry_triggered({}))
+
+    def test_trading_db_idempotent_import_and_wal_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            hist = tmp / "trade_history.json"
+            hist.write_text(
+                json.dumps(
+                    [
+                        {
+                            "trade_id": "PAPER-1111",
+                            "symbol": "DOGEUSDT",
+                            "side": "BUY",
+                            "qty": 100.0,
+                            "price": 0.1,
+                            "timestamp": "2026-11-13T20:00:00Z",
+                        },
+                        {
+                            "trade_id": "PAPER-2222",
+                            "symbol": "DOGEUSDT",
+                            "side": "SELL",
+                            "qty": 100.0,
+                            "price": 0.105,
+                            "pnl": 0.5,
+                            "timestamp": "2026-11-13T20:10:00Z",
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            db_path = tmp / "test_phase1.db"
+            db = TradingDB(db_path)
+            try:
+                p1 = db.import_from_json(history_path=hist)
+                p2 = db.import_from_json(history_path=hist)
+                self.assertEqual(p1["history"], 2)
+                self.assertEqual(p2["history"], 0)
+                self.assertEqual(db.get_portfolio_summary()["total_trades"], 2)
+
+                for i in range(15):
+                    db.log_event("INFO", "@test", "LOG", f"entry {i}")
+                db.prune_and_checkpoint(keep_logs=5)
+                self.assertLessEqual(len(db.get_recent_logs(limit=50)), 5)
+            finally:
+                db.close_all()
 
 
 if __name__ == "__main__":

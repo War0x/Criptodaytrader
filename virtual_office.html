@@ -1494,28 +1494,20 @@
     }
 
     // ACCIONES DE BOTONES
-    function runScanner() {
-      fetch("/api/run-scanner", { method: "POST" })
-        .then(r => r.json())
-        .then(d => {
-          alert(d.msg || "Binance Market Scanner ejecutándose...");
-          refreshStatus();
-        })
-        .catch(() => alert("Binance Market Scanner lanzado en segundo plano."));
-    }
-
-    function executePaperTrade() {
-      fetch("/api/execute-paper", { method: "POST" })
-        .then(r => r.json())
-        .then(d => {
-          alert(d.msg || "Orden de prueba enviada a Binance broker.");
-          refreshStatus();
-        })
-        .catch(() => alert("Orden Paper Trading enviada al broker."));
+    function getCsrfHeaders(extra) {
+      const tokenEl = document.querySelector('meta[name="csrf-token"]');
+      const headers = Object.assign({}, extra || {});
+      if (tokenEl && tokenEl.content) {
+        headers["X-CSRF-Token"] = tokenEl.content;
+      }
+      return headers;
     }
 
     function openHistory() {
-      fetch("/api/open-history", { method: "POST" })
+      fetch("/api/open-history", {
+        method: "POST",
+        headers: getCsrfHeaders()
+      })
         .then(r => r.json())
         .then(d => alert(d.msg))
         .catch(() => alert("Abriendo historial de operaciones..."));
@@ -1525,7 +1517,7 @@
       if (currentAgent) {
         fetch("/api/run-agent", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: getCsrfHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ agent: currentAgent.id })
         })
         .then(r => r.json())
@@ -1537,7 +1529,7 @@
     function toggleAutonomous() {
       fetch("/api/toggle-autonomous", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getCsrfHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({})
       })
       .then(r => r.json())

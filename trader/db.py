@@ -1,6 +1,8 @@
 # trader/db.py
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import os
 import sqlite3
@@ -18,6 +20,33 @@ def _utc_ts() -> float:
     return time.time()
 
 
+def _parse_ts(val: Any, fallback: Optional[float] = None) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        try:
+            s = val.strip().replace("Z", "+00:00")
+            return datetime.datetime.fromisoformat(s).timestamp()
+        except Exception:
+            pass
+    return fallback if fallback is not None else _utc_ts()
+
+
+def _trade_fingerprint(h: Dict[str, Any]) -> str:
+    tid = h.get("trade_id")
+    if tid:
+        return str(tid)
+    key = (
+        str(h.get("symbol", "")).upper(),
+        str(h.get("side", "")).upper(),
+        str(h.get("qty", "")),
+        str(h.get("price", h.get("entry_price", h.get("entry", "")))),
+        str(h.get("timestamp", h.get("closed_at", h.get("created_at", "")))),
+    )
+    digest = hashlib.sha256("|".join(key).encode("utf-8")).hexdigest()[:12].upper()
+    return f"LEG-{digest}"
+
+
 def _json_dumps(obj: Any) -> str:
     return json.dumps(obj if obj is not None else {}, ensure_ascii=False, separators=(",", ":"))
 
@@ -33,7 +62,7 @@ def _json_loads(raw: Optional[str], default: Any = None) -> Any:
 
 class TradingDB:
     """
-    Capa de persistencia SQLite en modo WAL, thread-safe y atómica
+    Capa de persistencia SQLite en modo WAL, thread-safe, deduplicada y atómica
     para Criptodaytrader y Daytrader.
     """
 
@@ -53,7 +82,7 @@ class TradingDB:
             conn = sqlite3.connect(
                 str(self.db_path),
                 timeout=self._busy_timeout_ms / 1000.0,
-                isolation_level=None,  # Control explícito de transacciones
+                isolation_level=None,
                 check_same_thread=True,
             )
             conn.row_factory = sqlite3.Row
@@ -78,7 +107,7 @@ class TradingDB:
                 try:
                     conn.execute("COMMIT;")
                 except sqlite3.OperationalError:
-                    pass  # Transaction was committed externally (e.g. executescript)
+                    pass
             except Exception:
                 try:
                     conn.execute("ROLLBACK;")
@@ -156,6 +185,7 @@ class TradingDB:
 
                 CREATE TABLE IF NOT EXISTS trade_history (
                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_id     TEXT,
                     symbol       TEXT NOT NULL,
                     side         TEXT NOT NULL CHECK (side IN ('LONG', 'SHORT', 'BUY', 'SELL')),
                     qty          REAL NOT NULL,
@@ -195,6 +225,25 @@ class TradingDB:
                     updated_at REAL NOT NULL
                 );
                 """
+            )
+            # Migración segura de bases creadas antes de añadir trade_id único
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(trade_history);").fetchall()}
+            if "trade_id" not in cols:
+                conn.execute("ALTER TABLE trade_history ADD COLUMN trade_id TEXT;")
+            # Limpiar posibles duplicados antiguos antes de crear el índice único
+            dup_exists = conn.execute(
+                "SELECT 1 FROM trade_history WHERE trade_id IS NOT NULL GROUP BY trade_id HAVING COUNT(*) > 1 LIMIT 1;"
+            ).fetchone()
+            if dup_exists:
+                conn.execute(
+                    """
+                    DELETE FROM trade_history
+                    WHERE trade_id IS NOT NULL
+                      AND id NOT IN (SELECT MIN(id) FROM trade_history WHERE trade_id IS NOT NULL GROUP BY trade_id);
+                    """
+                )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_history_trade_id ON trade_history(trade_id);"
             )
 
     # ------------------------------------------------------------------ #
@@ -240,9 +289,9 @@ class TradingDB:
         opened_at: Optional[float] = None,
     ) -> None:
         now = _utc_ts()
-        opened = opened_at if opened_at is not None else now
+        opened = _parse_ts(opened_at, fallback=now)
         side_norm = side.upper()
-        if side_norm not in ("LONG", "SHORT"):
+        if side_norm not in ("LONG", "SHORT", "BUY", "SELL"):
             raise ValueError(f"Lado inválido: {side}")
         if qty <= 0 or entry_price <= 0:
             raise ValueError("qty y entry_price deben ser mayores a 0")
@@ -281,6 +330,49 @@ class TradingDB:
                 ),
             )
 
+    def replace_positions(self, items: Iterable[Dict[str, Any]]) -> int:
+        """Sincroniza la tabla positions con la fotografía autoritativa actual (ej. broker/portfolio.json)."""
+        now = _utc_ts()
+        pos_list = list(items)
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM positions;")
+            count = 0
+            for p in pos_list:
+                if not isinstance(p, dict) or not p.get("symbol"):
+                    continue
+                qty = float(p.get("qty", p.get("shares", 0.0)))
+                entry = float(p.get("entry_price", p.get("price", 0.0)))
+                if qty <= 0 or entry <= 0:
+                    continue
+                stop_p = p.get("stop_price")
+                stop_val = float(stop_p) if stop_p is not None else entry * 0.98
+                tp_p = p.get("take_profit", p.get("target_price"))
+                tp_val = float(tp_p) if tp_p is not None else None
+                conn.execute(
+                    """
+                    INSERT INTO positions (
+                        symbol, side, qty, entry_price, stop_price, take_profit,
+                        strategy, opened_at, updated_at, notes, meta_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        str(p["symbol"]).upper(),
+                        str(p.get("side", "LONG")).upper(),
+                        qty,
+                        entry,
+                        stop_val,
+                        tp_val,
+                        str(p.get("strategy", "spot_sync")),
+                        _parse_ts(p.get("opened_at"), fallback=now),
+                        now,
+                        str(p.get("notes", "")),
+                        _json_dumps(p.get("meta", p)),
+                    ),
+                )
+                count += 1
+        return count
+
     def get_positions(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._read_tx() as conn:
             if symbol:
@@ -294,7 +386,10 @@ class TradingDB:
         result: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
-            d["meta"] = _json_loads(d.pop("meta_json", "{}"))
+            meta = _json_loads(d.pop("meta_json", "{}"))
+            d["meta"] = meta
+            if d.get("take_profit") is not None and "target_price" not in d:
+                d["target_price"] = d["take_profit"]
             result.append(d)
         return result
 
@@ -306,13 +401,14 @@ class TradingDB:
         commission: float = 0.0,
         closed_at: Optional[float] = None,
         meta: Optional[Dict[str, Any]] = None,
+        trade_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Cierra la posición atómicamente: elimina de `positions`, calcula PnL y R-múltiple,
         registra en `trade_history` y escribe telemetría en una sola transacción.
         """
         sym = symbol.upper()
-        now = closed_at if closed_at is not None else _utc_ts()
+        now = _parse_ts(closed_at, fallback=_utc_ts())
 
         with self._write_tx() as conn:
             row = conn.execute(
@@ -327,7 +423,7 @@ class TradingDB:
             stop = float(pos["stop_price"])
             side = pos["side"]
 
-            direction = 1.0 if side == "LONG" else -1.0
+            direction = 1.0 if side in ("LONG", "BUY") else -1.0
             gross_pnl = (float(exit_price) - entry) * qty * direction
             net_pnl = gross_pnl - float(commission)
             notional = entry * qty
@@ -340,17 +436,20 @@ class TradingDB:
             if meta:
                 merged_meta.update(meta)
 
+            tid = trade_id or f"CLOSE-{sym}-{int(now * 1000)}"
+
             conn.execute("DELETE FROM positions WHERE symbol = ?;", (sym,))
             cur = conn.execute(
                 """
-                INSERT INTO trade_history (
-                    symbol, side, qty, entry_price, exit_price, stop_price, take_profit,
+                INSERT OR IGNORE INTO trade_history (
+                    trade_id, symbol, side, qty, entry_price, exit_price, stop_price, take_profit,
                     gross_pnl, commission, net_pnl, pnl_pct, r_multiple,
                     exit_reason, strategy, opened_at, closed_at, meta_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
+                    tid,
                     sym,
                     side,
                     qty,
@@ -370,7 +469,7 @@ class TradingDB:
                     _json_dumps(merged_meta),
                 ),
             )
-            trade_id = cur.lastrowid
+            row_id = cur.lastrowid
 
             conn.execute(
                 """
@@ -382,7 +481,8 @@ class TradingDB:
                     f"Closed {side} {sym} @ {exit_price:.6f} ({exit_reason}) Net PnL: {net_pnl:+.4f}",
                     _json_dumps(
                         {
-                            "trade_id": trade_id,
+                            "trade_id": tid,
+                            "row_id": row_id,
                             "symbol": sym,
                             "net_pnl": round(net_pnl, 6),
                             "r_multiple": round(r_multiple, 4),
@@ -393,7 +493,7 @@ class TradingDB:
             )
 
         return {
-            "trade_id": trade_id,
+            "trade_id": tid,
             "symbol": sym,
             "side": side,
             "qty": qty,
@@ -428,7 +528,7 @@ class TradingDB:
         created_at: Optional[float] = None,
     ) -> None:
         now = _utc_ts()
-        created = created_at if created_at is not None else now
+        created = _parse_ts(created_at, fallback=now)
         with self._write_tx() as conn:
             conn.execute(
                 """
@@ -481,6 +581,7 @@ class TradingDB:
         with self._write_tx() as conn:
             if replace_all:
                 conn.execute("DELETE FROM watchlist;")
+            saved = 0
             for item in item_list:
                 sym = str(item.get("symbol", "")).upper()
                 if not sym:
@@ -512,11 +613,12 @@ class TradingDB:
                         float(item.get("low_24h", item.get("lowPrice", 0.0))),
                         float(item.get("volume_24h", item.get("volume_usdt", item.get("quoteVolume", 0.0)))),
                         str(item.get("signal", item.get("setup", "NONE"))).upper(),
-                        float(item.get("updated_at", now)),
+                        float(_parse_ts(item.get("updated_at"), fallback=now)),
                         _json_dumps(item.get("meta", item)),
                     ),
                 )
-        return len(item_list)
+                saved += 1
+        return saved
 
     def get_watchlist(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM watchlist ORDER BY score DESC, updated_at DESC"
@@ -530,12 +632,17 @@ class TradingDB:
         result: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
-            d["meta"] = _json_loads(d.pop("meta_json", "{}"))
+            meta = _json_loads(d.pop("meta_json", "{}"))
+            d["meta"] = meta
+            if "price" not in d and d.get("last_price"):
+                d["price"] = d["last_price"]
+            if isinstance(meta, dict) and "change_24h_pct" in meta and "change_24h_pct" not in d:
+                d["change_24h_pct"] = meta["change_24h_pct"]
             result.append(d)
         return result
 
     # ------------------------------------------------------------------ #
-    # Telemetría y Resumen de Portafolio
+    # Telemetría, Retención WAL y Resumen de Portafolio
     # ------------------------------------------------------------------ #
     def log_event(
         self,
@@ -584,9 +691,43 @@ class TradingDB:
             out.append(d)
         return out
 
+    def prune_and_checkpoint(self, keep_logs: int = 1000) -> int:
+        """Elimina telemetría antigua y trunca el archivo -wal para evitar crecimiento ilimitado."""
+        deleted = 0
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM telemetry_logs
+                WHERE id NOT IN (
+                    SELECT id FROM telemetry_logs ORDER BY id DESC LIMIT ?
+                );
+                """,
+                (int(keep_logs),),
+            )
+            deleted = cur.rowcount or 0
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        return deleted
+
+    def get_trade_history(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trade_history ORDER BY closed_at DESC LIMIT ?;",
+                (int(limit),),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["meta"] = _json_loads(d.pop("meta_json", "{}"))
+            out.append(d)
+        return out
+
     def get_portfolio_summary(self, initial_capital: Optional[float] = None) -> Dict[str, Any]:
         if initial_capital is None:
             initial_capital = float(self.get_config("initial_capital", 100.0))
+
+        live_cash = self.get_config("live_cash")
 
         with self._read_tx() as conn:
             pos_rows = conn.execute("SELECT * FROM positions;").fetchall()
@@ -607,13 +748,13 @@ class TradingDB:
         total_trades = int(hist_agg["total_trades"])
         wins = int(hist_agg["wins"])
         equity_base = float(initial_capital) + realized_pnl
-        available_cash = max(0.0, equity_base - open_exposure)
+        available_cash = float(live_cash) if live_cash is not None else max(0.0, equity_base - open_exposure)
         win_rate = (wins / total_trades * 100.0) if total_trades > 0 else 0.0
 
         return {
             "initial_capital": float(initial_capital),
             "realized_pnl": round(realized_pnl, 6),
-            "equity_base": round(equity_base, 6),
+            "equity_base": round(available_cash + open_exposure, 6),
             "open_positions_count": len(pos_rows),
             "open_exposure": round(open_exposure, 6),
             "open_risk_usd": round(open_risk, 6),
@@ -624,7 +765,7 @@ class TradingDB:
         }
 
     # ------------------------------------------------------------------ #
-    # Compatibilidad hacia atrás (Import / Export JSON atómico)
+    # Sincronización idempotente (Cero Split-Brain / Cero Duplicados)
     # ------------------------------------------------------------------ #
     @staticmethod
     def _atomic_write_json(path: Path, data: Any) -> None:
@@ -647,29 +788,38 @@ class TradingDB:
         watchlist_path: Optional[Union[str, Path]] = None,
         history_path: Optional[Union[str, Path]] = None,
         config_path: Optional[Union[str, Path]] = None,
+        sync_positions_exact: bool = False,
     ) -> Dict[str, int]:
         counts = {"positions": 0, "watchlist": 0, "history": 0, "config": 0}
 
         if positions_path and Path(positions_path).exists():
             try:
                 raw = json.loads(Path(positions_path).read_text(encoding="utf-8"))
-                items = raw.values() if isinstance(raw, dict) else raw
+                if isinstance(raw, dict):
+                    if "cash" in raw:
+                        self.set_config("live_cash", float(raw["cash"]))
+                    items = raw.get("positions", [])
+                else:
+                    items = raw
                 if isinstance(items, list):
-                    for p in items:
-                        if isinstance(p, dict) and "symbol" in p:
-                            self.save_position(
-                                symbol=p["symbol"],
-                                side=p.get("side", "LONG"),
-                                qty=float(p.get("qty", p.get("shares", 1.0))),
-                                entry_price=float(p.get("entry_price", p.get("price", 1.0))),
-                                stop_price=float(p.get("stop_price", float(p.get("entry_price", 1.0)) * 0.98)),
-                                take_profit=p.get("take_profit"),
-                                strategy=p.get("strategy", "legacy_import"),
-                                notes=p.get("notes", ""),
-                                meta=p.get("meta"),
-                                opened_at=p.get("opened_at"),
-                            )
-                            counts["positions"] += 1
+                    if sync_positions_exact:
+                        counts["positions"] = self.replace_positions(items)
+                    else:
+                        for p in items:
+                            if isinstance(p, dict) and "symbol" in p:
+                                self.save_position(
+                                    symbol=p["symbol"],
+                                    side=p.get("side", "LONG"),
+                                    qty=float(p.get("qty", p.get("shares", 1.0))),
+                                    entry_price=float(p.get("entry_price", p.get("price", 1.0))),
+                                    stop_price=float(p.get("stop_price") or float(p.get("entry_price", p.get("price", 1.0))) * 0.98),
+                                    take_profit=p.get("take_profit", p.get("target_price")),
+                                    strategy=p.get("strategy", "legacy_import"),
+                                    notes=p.get("notes", ""),
+                                    meta=p.get("meta", p),
+                                    opened_at=p.get("opened_at"),
+                                )
+                                counts["positions"] += 1
             except Exception as e:
                 print(f"[db] Error importando positions: {e}")
 
@@ -678,13 +828,9 @@ class TradingDB:
                 raw = json.loads(Path(watchlist_path).read_text(encoding="utf-8"))
                 hits = raw.get("hits", raw) if isinstance(raw, dict) else raw
                 items = hits if isinstance(hits, list) else list(hits.values())
-                norm_items = []
-                for w in items:
-                    if isinstance(w, str):
-                        norm_items.append({"symbol": w})
-                    elif isinstance(w, dict):
-                        norm_items.append(w)
-                counts["watchlist"] = self.save_watchlist(norm_items)
+                norm_items = [{"symbol": w} if isinstance(w, str) else w for w in items if isinstance(w, (str, dict))]
+                if norm_items:
+                    counts["watchlist"] = self.save_watchlist(norm_items, replace_all=True)
             except Exception as e:
                 print(f"[db] Error importando watchlist: {e}")
 
@@ -692,38 +838,51 @@ class TradingDB:
             try:
                 raw = json.loads(Path(history_path).read_text(encoding="utf-8"))
                 if isinstance(raw, list):
+                    now = _utc_ts()
                     with self._write_tx() as conn:
                         for h in raw:
-                            if isinstance(h, dict) and "symbol" in h:
-                                conn.execute(
-                                    """
-                                    INSERT INTO trade_history (
-                                        symbol, side, qty, entry_price, exit_price, stop_price, take_profit,
-                                        gross_pnl, commission, net_pnl, pnl_pct, r_multiple,
-                                        exit_reason, strategy, opened_at, closed_at, meta_json
-                                    )
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                                    """,
-                                    (
-                                        str(h["symbol"]).upper(),
-                                        str(h.get("side", "LONG")).upper(),
-                                        float(h.get("qty", 1.0)),
-                                        float(h.get("entry_price", h.get("price", 1.0))),
-                                        float(h.get("exit_price", 1.0)),
-                                        float(h.get("stop_price", h.get("entry_price", 1.0))),
-                                        h.get("take_profit"),
-                                        float(h.get("gross_pnl", h.get("net_pnl", 0.0))),
-                                        float(h.get("commission", 0.0)),
-                                        float(h.get("net_pnl", 0.0)),
-                                        float(h.get("pnl_pct", 0.0)),
-                                        float(h.get("r_multiple", 0.0)),
-                                        str(h.get("exit_reason", "LEGACY_IMPORT")),
-                                        str(h.get("strategy", "legacy_import")),
-                                        float(h.get("opened_at", _utc_ts())),
-                                        float(h.get("closed_at", _utc_ts())),
-                                        _json_dumps(h.get("meta")),
-                                    ),
+                            if not isinstance(h, dict) or "symbol" not in h:
+                                continue
+                            tid = _trade_fingerprint(h)
+                            px = float(h.get("price", h.get("entry_price", h.get("entry", 0.0))))
+                            entry_p = float(h.get("entry_price", px))
+                            exit_p = float(h.get("exit_price", px))
+                            stop_p = float(h.get("stop_price") or h.get("stop") or entry_p)
+                            pnl_val = float(h.get("net_pnl", h.get("pnl", h.get("realized_pnl", 0.0))))
+                            gross_val = float(h.get("gross_pnl", pnl_val))
+                            ts_val = _parse_ts(h.get("closed_at") or h.get("timestamp") or h.get("created_at"), fallback=now)
+                            opened_val = _parse_ts(h.get("opened_at") or h.get("timestamp") or h.get("created_at"), fallback=ts_val)
+                            cur = conn.execute(
+                                """
+                                INSERT OR IGNORE INTO trade_history (
+                                    trade_id, symbol, side, qty, entry_price, exit_price, stop_price, take_profit,
+                                    gross_pnl, commission, net_pnl, pnl_pct, r_multiple,
+                                    exit_reason, strategy, opened_at, closed_at, meta_json
                                 )
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                                """,
+                                (
+                                    tid,
+                                    str(h["symbol"]).upper(),
+                                    str(h.get("side", "LONG")).upper(),
+                                    float(h.get("qty", 1.0)),
+                                    entry_p,
+                                    exit_p,
+                                    stop_p,
+                                    h.get("take_profit", h.get("target_price")),
+                                    gross_val,
+                                    float(h.get("commission", 0.0)),
+                                    pnl_val,
+                                    float(h.get("pnl_pct", 0.0)),
+                                    float(h.get("r_multiple", 0.0)),
+                                    str(h.get("exit_reason", h.get("why", "TRADE_LOG"))),
+                                    str(h.get("strategy", h.get("mode", "paper"))),
+                                    opened_val,
+                                    ts_val,
+                                    _json_dumps(h.get("meta", h)),
+                                ),
+                            )
+                            if cur.rowcount:
                                 counts["history"] += 1
             except Exception as e:
                 print(f"[db] Error importando history: {e}")
@@ -731,43 +890,36 @@ class TradingDB:
         if config_path and Path(config_path).exists():
             try:
                 cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
-                if isinstance(cfg, dict):
-                    for k, v in cfg.items():
-                        self.set_config(k, v)
-                        counts["config"] += 1
+                if isinstance(cfg, dict) and "budget" in cfg:
+                    self.set_config("initial_capital", float(cfg["budget"]))
+                    counts["config"] = 1
             except Exception as e:
                 print(f"[db] Error importando config: {e}")
 
         return counts
 
-    def export_to_json(self, output_dir: Union[str, Path]) -> Dict[str, Path]:
+    def export_to_json(self, output_dir: Union[str, Path], include_config: bool = False) -> Dict[str, Path]:
+        """Exporta estado atómico sin sobrescribir `config.json` por defecto."""
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
         positions = self.get_positions()
         watchlist = self.get_watchlist()
-        with self._read_tx() as conn:
-            history_rows = conn.execute(
-                "SELECT * FROM trade_history ORDER BY closed_at DESC;"
-            ).fetchall()
-            cfg_rows = conn.execute("SELECT key, value_json FROM kv_config;").fetchall()
+        history = self.get_trade_history(limit=500)
 
-        history = []
-        for r in history_rows:
-            d = dict(r)
-            d["meta"] = _json_loads(d.pop("meta_json", "{}"))
-            history.append(d)
-
-        config = {r["key"]: _json_loads(r["value_json"]) for r in cfg_rows}
-
-        files = {
+        files: Dict[str, Path] = {
             "positions": out / "portfolio.json",
             "watchlist": out / "watchlist.json",
             "history": out / "trade_history.json",
-            "config": out / "config.json",
         }
         self._atomic_write_json(files["positions"], {"positions": positions, "cash": self.get_portfolio_summary()["available_cash"]})
         self._atomic_write_json(files["watchlist"], {"hits": watchlist, "updated_at": _utc_ts()})
         self._atomic_write_json(files["history"], history)
-        self._atomic_write_json(files["config"], config)
+
+        if include_config:
+            with self._read_tx() as conn:
+                cfg_rows = conn.execute("SELECT key, value_json FROM kv_config;").fetchall()
+            config = {r["key"]: _json_loads(r["value_json"]) for r in cfg_rows}
+            files["config"] = out / "config.json"
+            self._atomic_write_json(files["config"], config)
         return files

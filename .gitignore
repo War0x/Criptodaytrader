@@ -29,3 +29,7 @@ desktop.ini
 *.db
 *.db-wal
 *.db-shm
+
+# Local credentials & runtime config
+trader/config.json
+trader/*.env
