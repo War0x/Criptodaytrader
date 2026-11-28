@@ -442,26 +442,28 @@ class TestBrokerExecutionAndPortfolio(unittest.TestCase):
             "why": "Unit test paper execution",
         }
 
-        # 1. Execute BUY
+        # 1. Execute BUY (deducts notional $50.00 + 0.1% commission $0.05)
         updated_port, trade_record = broker_mod.execute_paper_order(order, initial_portfolio, live_price=200.0)
         self.assertEqual(trade_record["status"], "FILLED")
-        self.assertEqual(updated_port["cash"], 50.0)  # $100 - (0.25 * 200 = $50)
+        self.assertEqual(trade_record["fee"], 0.05)
+        self.assertEqual(updated_port["cash"], 49.95)
         self.assertEqual(len(updated_port["positions"]), 1)
         self.assertEqual(updated_port["positions"][0]["symbol"], "SYNTHUSDT")
         self.assertEqual(updated_port["positions"][0]["qty"], 0.25)
-        self.assertEqual(updated_port["portfolio_value"], 100.0)
+        self.assertEqual(updated_port["portfolio_value"], 99.95)
 
         # 2. Update current_price for profit simulation ($208.0)
         updated_port["positions"][0]["current_price"] = 208.0
 
-        # 3. Flatten position
+        # 3. Flatten position (proceeds $52.00 - 0.1% exit fee $0.052 -> $101.90 cash, net PnL $1.90)
         flattened_port, flat_record = broker_mod.flatten_position("SYNTHUSDT", updated_port, [], dry_run=False)
         self.assertEqual(flat_record["status"], "FILLED")
         self.assertEqual(len(flattened_port["positions"]), 0)
-        # Cash = $50 + (0.25 * 208 = $52) = $102
-        self.assertEqual(flattened_port["cash"], 102.0)
-        self.assertEqual(flattened_port["portfolio_value"], 102.0)
-        self.assertEqual(flat_record["pnl"], 2.0)
+        self.assertEqual(flattened_port["cash"], 101.9)
+        self.assertEqual(flattened_port["portfolio_value"], 101.9)
+        self.assertEqual(flat_record["gross_pnl"], 2.0)
+        self.assertEqual(flat_record["pnl"], 1.9)
+        self.assertAlmostEqual(flat_record["commission"], 0.102, places=3)
 
     def test_hmac_sha256_signing(self):
         """Verify HMAC-SHA256 signature generator for signed Binance REST requests."""
@@ -650,6 +652,70 @@ class TestPhase1Hardening(unittest.TestCase):
                 self.assertLessEqual(len(db.get_recent_logs(limit=50)), 5)
             finally:
                 db.close_all()
+
+
+class TestPhase3QuantitativeExecution(unittest.TestCase):
+    """10. Phase 3: closed-candle breakout check and native Binance Spot OCO exit."""
+
+    def test_entry_closed_candle_prevents_intra_candle_wick_trigger(self):
+        from unittest.mock import patch
+
+        now_ms = 1794614400000
+        # 22 prior closed bars oscillating below resistance 100.0; closed bar [-2] closes at 99.5 (no breakout),
+        # while incomplete forming bar [-1] spikes up to 105.0 (intra-candle fake breakout).
+        klines = [
+            [now_ms + i * 300000, "98.0", "100.0", "97.5", "99.0", "1000.0", now_ms + (i + 1) * 300000, "99000", "50", "500", "49500", "0"]
+            for i in range(22)
+        ]
+        klines.append([now_ms + 22 * 300000, "99.0", "99.8", "98.5", "99.5", "1100.0", now_ms + 23 * 300000, "109450", "55", "600", "59700", "0"])
+        klines.append([now_ms + 23 * 300000, "99.5", "105.5", "99.4", "105.0", "5000.0", now_ms + 24 * 300000, "525000", "200", "4000", "420000", "0"])
+
+        with patch.object(entry_mod, "fetch_klines", side_effect=[klines, None]):
+            res_wait = entry_mod.evaluate_breakout("SOLUSDT", interval="5m", closed_only=True)
+        self.assertEqual(res_wait["status"], "waiting")
+        self.assertEqual(res_wait["evaluated_candle"], "closed_bar")
+        self.assertEqual(res_wait["price"], 99.5)
+
+        # Now confirm breakout when closed candle [-2] itself finishes above 100.0 with higher volume
+        klines[-2] = [now_ms + 22 * 300000, "99.2", "102.0", "99.0", "101.5", "2200.0", now_ms + 23 * 300000, "223300", "120", "1500", "152250", "0"]
+        with patch.object(entry_mod, "fetch_klines", side_effect=[klines, None]):
+            res_trig = entry_mod.evaluate_breakout("SOLUSDT", interval="5m", closed_only=True)
+        self.assertEqual(res_trig["status"], "triggered")
+        self.assertEqual(res_trig["evaluated_candle"], "closed_bar")
+        self.assertEqual(res_trig["price"], 101.5)
+
+    def test_binance_live_oco_exit_payload(self):
+        from unittest.mock import MagicMock, patch
+
+        fake_client = MagicMock()
+        fake_client.post_json.return_value = {"orderListId": 987654, "listOrderStatus": "EXECUTING"}
+
+        with patch.object(broker_mod, "get_http_client", return_value=fake_client):
+            resp = broker_mod.place_binance_oco_exit(
+                symbol="SOLUSDT",
+                qty=0.25,
+                target_price=215.0,
+                stop_price=195.0,
+                stop_limit_price=194.8,
+                api_key="test_key",
+                api_secret="test_secret",
+                testnet=True,
+            )
+
+        self.assertEqual(resp["orderListId"], 987654)
+        fake_client.post_json.assert_called_once()
+        called_url = fake_client.post_json.call_args[0][0]
+        called_headers = fake_client.post_json.call_args[1]["headers"]
+        self.assertIn("/api/v3/orderList/oco?", called_url)
+        self.assertIn("testnet.binance.vision", called_url)
+        self.assertIn("aboveType=LIMIT_MAKER", called_url)
+        self.assertIn("abovePrice=215.0", called_url)
+        self.assertIn("belowType=STOP_LOSS_LIMIT", called_url)
+        self.assertIn("belowStopPrice=195.0", called_url)
+        self.assertIn("belowPrice=194.8", called_url)
+        self.assertIn("belowTimeInForce=GTC", called_url)
+        self.assertIn("signature=", called_url)
+        self.assertEqual(called_headers.get("X-MBX-APIKEY"), "test_key")
 
 
 if __name__ == "__main__":

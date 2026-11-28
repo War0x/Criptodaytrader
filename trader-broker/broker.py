@@ -126,19 +126,84 @@ def execute_binance_live_order(symbol, side, qty, order_type, price=None, api_ke
         raise
 
 
-def execute_paper_order(order, portfolio, live_price=None):
-    """Simulates instant fill of a bracket order at current market price."""
+PAPER_FEE_RATE = 0.001
+
+
+def place_binance_oco_exit(
+    symbol,
+    qty,
+    target_price,
+    stop_price,
+    stop_limit_price=None,
+    api_key="",
+    api_secret="",
+    testnet=False,
+):
+    """Places a native Binance Spot SELL OCO exit order (LIMIT_MAKER TP + STOP_LOSS_LIMIT SL) on /api/v3/orderList/oco."""
+    base_url = BINANCE_TESTNET_URL if testnet else BINANCE_PROD_URL
+    endpoint = f"{base_url}/api/v3/orderList/oco"
+
+    tp_val = float(target_price)
+    sl_val = float(stop_price)
+    if sl_limit := stop_limit_price:
+        sl_limit_val = float(sl_limit)
+    else:
+        sl_limit_val = round(sl_val * 0.999, 6)
+
+    timestamp = int(time.time() * 1000)
+    params = {
+        "symbol": symbol.strip().upper(),
+        "side": "SELL",
+        "quantity": str(qty),
+        "aboveType": "LIMIT_MAKER",
+        "abovePrice": str(tp_val),
+        "belowType": "STOP_LOSS_LIMIT",
+        "belowStopPrice": str(sl_val),
+        "belowPrice": str(sl_limit_val),
+        "belowTimeInForce": "GTC",
+        "timestamp": str(timestamp),
+        "recvWindow": "5000",
+    }
+    query_str, signature = sign_binance_request(params, api_secret)
+    full_url = f"{endpoint}?{query_str}&signature={signature}"
+
+    try:
+        return get_http_client().post_json(
+            full_url,
+            body=b"",
+            headers={
+                "X-MBX-APIKEY": api_key,
+                "User-Agent": "BinanceCryptoBroker/1.0",
+            },
+            timeout=10.0,
+            method="POST",
+        )
+    except HTTPRequestError as e:
+        if e.status:
+            try:
+                err_payload = json.loads(e.body.decode("utf-8"))
+                raise RuntimeError(
+                    f"Binance OCO API Error {e.status}: {err_payload.get('msg', 'Unknown')} (code: {err_payload.get('code')})"
+                ) from e
+            except Exception:
+                raise RuntimeError(f"Binance OCO HTTP {e.status}: {e.reason}") from e
+        raise
+
+
+def execute_paper_order(order, portfolio, live_price=None, fee_rate=PAPER_FEE_RATE):
+    """Simulates instant fill of a bracket order deducting Binance spot taker commission (0.1%)."""
     symbol = order["symbol"].strip().upper()
     side = order["side"].strip().upper()
     qty = float(order.get("qty", order.get("qty_float", 0.0)))
     stop_price = float(order.get("stop_loss_stop_price", 0.0)) if order.get("stop_loss_stop_price") else None
     target_price = float(order.get("take_profit_limit_price", 0.0)) if order.get("take_profit_limit_price") else None
-    
+
     fill_price = live_price if live_price else float(order.get("entry_price", order.get("limit_price", 0.0)))
     if fill_price <= 0:
         fill_price = 1.0
 
     notional = round(qty * fill_price, 2)
+    fee_usd = round(notional * float(fee_rate), 4)
     trade_id = f"PAPER-{uuid.uuid4().hex[:8].upper()}"
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -147,9 +212,12 @@ def execute_paper_order(order, portfolio, live_price=None):
     cash = float(portfolio.get("cash", 100.0))
 
     if side == "BUY":
-        if cash < notional:
-            raise ValueError(f"Insufficient cash ${cash:.2f} to paper buy ${notional:.2f} of {symbol}")
-        cash = round(cash - notional, 2)
+        total_debit = round(notional + fee_usd, 4)
+        if cash + 1e-6 < total_debit:
+            raise ValueError(
+                f"Insufficient cash ${cash:.2f} to paper buy ${notional:.2f} + ${fee_usd:.2f} fee of {symbol}"
+            )
+        cash = round(cash - notional - fee_usd, 2)
 
         # Check if already holding this symbol
         existing = next((p for p in positions if p["symbol"] == symbol), None)
@@ -161,6 +229,7 @@ def execute_paper_order(order, portfolio, live_price=None):
             existing["current_price"] = fill_price
             existing["stop_price"] = stop_price
             existing["target_price"] = target_price
+            existing["entry_fee"] = round(float(existing.get("entry_fee", 0.0)) + fee_usd, 4)
             existing["pnl"] = round((fill_price - avg_entry) * tot_qty, 2)
             existing["pnl_pct"] = round(((fill_price - avg_entry) / avg_entry) * 100.0, 2)
         else:
@@ -171,6 +240,7 @@ def execute_paper_order(order, portfolio, live_price=None):
                 "current_price": fill_price,
                 "stop_price": stop_price,
                 "target_price": target_price,
+                "entry_fee": fee_usd,
                 "pnl": 0.0,
                 "pnl_pct": 0.0,
                 "opened_at": now_iso,
@@ -179,7 +249,7 @@ def execute_paper_order(order, portfolio, live_price=None):
         existing = next((p for p in positions if p["symbol"] == symbol), None)
         if not existing or existing["qty"] < qty - 1e-6:
             raise ValueError(f"Cannot sell {qty} {symbol}: holding {existing['qty'] if existing else 0}")
-        cash = round(cash + notional, 2)
+        cash = round(cash + notional - fee_usd, 2)
         existing["qty"] = round(existing["qty"] - qty, 6)
         if existing["qty"] <= 1e-6:
             positions = [p for p in positions if p["symbol"] != symbol]
@@ -205,6 +275,9 @@ def execute_paper_order(order, portfolio, live_price=None):
         "qty": qty,
         "price": fill_price,
         "notional": notional,
+        "fee": fee_usd,
+        "commission": fee_usd,
+        "fee_rate": float(fee_rate),
         "stop_price": stop_price,
         "target_price": target_price,
         "status": "FILLED",
@@ -216,8 +289,8 @@ def execute_paper_order(order, portfolio, live_price=None):
     return updated_portfolio, trade_record
 
 
-def flatten_position(symbol, portfolio, trade_history, live_price=None, dry_run=False):
-    """Closes an open position at current market price."""
+def flatten_position(symbol, portfolio, trade_history, live_price=None, dry_run=False, fee_rate=PAPER_FEE_RATE):
+    """Closes an open position at current market price deducting Spot commission."""
     sym = symbol.strip().upper()
     positions = portfolio.get("positions", [])
     pos = next((p for p in positions if p["symbol"] == sym), None)
@@ -229,11 +302,17 @@ def flatten_position(symbol, portfolio, trade_history, live_price=None, dry_run=
         live_price = get_binance_market_price(sym) or float(pos.get("current_price", pos["entry_price"]))
     entry_price = float(pos["entry_price"])
     notional = round(qty * live_price, 2)
-    pnl = round((live_price - entry_price) * qty, 2)
-    pnl_pct = round(((live_price - entry_price) / entry_price) * 100.0, 2)
+    sell_fee = round(notional * float(fee_rate), 4)
+    entry_fee = float(pos.get("entry_fee", 0.0))
+    total_commission = round(entry_fee + sell_fee, 4)
+
+    gross_pnl = round((live_price - entry_price) * qty, 2)
+    net_pnl = round(gross_pnl - sell_fee - entry_fee, 2)
+    cost_basis = entry_price * qty
+    pnl_pct = round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    cash = round(float(portfolio.get("cash", 0.0)) + notional, 2)
+    cash = round(float(portfolio.get("cash", 0.0)) + notional - sell_fee, 2)
     remaining_positions = [p for p in positions if p["symbol"] != sym]
     pos_val = sum(p["qty"] * p.get("current_price", p["entry_price"]) for p in remaining_positions)
     port_val = round(cash + pos_val, 2)
@@ -255,12 +334,16 @@ def flatten_position(symbol, portfolio, trade_history, live_price=None, dry_run=
         "qty": qty,
         "price": live_price,
         "notional": notional,
-        "pnl": pnl,
+        "gross_pnl": gross_pnl,
+        "pnl": net_pnl,
         "pnl_pct": pnl_pct,
+        "fee": sell_fee,
+        "commission": total_commission,
+        "fee_rate": float(fee_rate),
         "status": "FILLED",
         "mode": portfolio.get("mode", "PAPER"),
         "timestamp": now_iso,
-        "why": f"Flatten/Close position: Realized PnL ${pnl:+.2f} ({pnl_pct:+.2f}%)",
+        "why": f"Flatten/Close position: Net PnL ${net_pnl:+.2f} ({pnl_pct:+.2f}%) after ${total_commission:.4f} fees",
     }
 
     return updated_portfolio, trade_record
@@ -389,9 +472,6 @@ def main():
         cfg = load_json(cfg_path, {})
         show_status(portfolio, history, cfg=cfg)
         return
-        history = load_json(hist_path, [])
-        show_status(portfolio, history)
-        return
 
     if args.command == "flatten":
         port_path = os.path.join(base_dir, args.portfolio)
@@ -472,6 +552,30 @@ def main():
                     testnet=use_testnet,
                 )
                 print(f"[+] Live Order Placed on Binance! Order ID: {resp.get('orderId')}")
+                tp_limit = order.get("take_profit_limit_price")
+                sl_stop = order.get("stop_loss_stop_price")
+                filled_qty = float(resp.get("executedQty") or qty)
+                oco_info = {}
+                if side.upper() == "BUY" and tp_limit and sl_stop and filled_qty > 0:
+                    try:
+                        oco_resp = place_binance_oco_exit(
+                            symbol=symbol,
+                            qty=filled_qty,
+                            target_price=tp_limit,
+                            stop_price=sl_stop,
+                            stop_limit_price=order.get("stop_loss_limit_price"),
+                            api_key=api_key,
+                            api_secret=api_secret,
+                            testnet=use_testnet,
+                        )
+                        oco_info["oco_order_list_id"] = oco_resp.get("orderListId")
+                        oco_info["oco_status"] = oco_resp.get("listOrderStatus", "EXECUTING")
+                        print(f"[+] Native Binance OCO Exit Armed! List ID: {oco_info['oco_order_list_id']}")
+                    except Exception as oco_err:
+                        oco_info["oco_status"] = "FAILED"
+                        oco_info["oco_error"] = str(oco_err)
+                        print(f"[!] Warning: Live entry placed, but OCO exit failed: {oco_err}")
+
                 trade_record = {
                     "trade_id": str(resp.get("orderId")),
                     "symbol": symbol,
@@ -482,6 +586,7 @@ def main():
                     "status": resp.get("status", "SUBMITTED"),
                     "mode": "TESTNET" if use_testnet else "LIVE",
                     "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    **oco_info,
                     "raw_response": resp,
                 }
                 history.append(trade_record)

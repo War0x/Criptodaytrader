@@ -186,12 +186,11 @@ class TestCryptoAlertsEngine(unittest.TestCase):
         )
         self.assertEqual(len(alerts), 1)
 
-        # Inspect updated portfolio
+        # Inspect updated portfolio (cash $50 + $48.00 exit - $0.048 fee = $97.95)
         updated_port = alerts_mod.load_json(self.portfolio_path)
         self.assertEqual(len(updated_port["positions"]), 0)  # Position was flattened
-        # Cash = 50 + (0.25 * 192 = 48) = 98.0
-        self.assertEqual(updated_port["cash"], 98.0)
-        self.assertEqual(updated_port["portfolio_value"], 98.0)
+        self.assertEqual(updated_port["cash"], 97.95)
+        self.assertEqual(updated_port["portfolio_value"], 97.95)
 
         # Inspect updated trade_history
         history = alerts_mod.load_json(self.history_path)
@@ -199,7 +198,9 @@ class TestCryptoAlertsEngine(unittest.TestCase):
         self.assertEqual(history[0]["symbol"], "SOLUSDT")
         self.assertEqual(history[0]["side"], "SELL")
         self.assertEqual(history[0]["price"], 192.0)
-        self.assertEqual(history[0]["pnl"], -2.0)
+        self.assertEqual(history[0]["gross_pnl"], -2.0)
+        self.assertEqual(history[0]["pnl"], -2.05)
+        self.assertEqual(history[0]["fee"], 0.048)
 
     def test_market_status(self):
         """Verify market status reports 24/7 Binance crypto session and funding time."""

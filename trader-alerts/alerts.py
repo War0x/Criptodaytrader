@@ -112,8 +112,11 @@ def fetch_multiple_prices(symbols, timeout=5.0, offline_dir=None):
     return prices
 
 
-def flatten_position_internal(symbol, portfolio, trade_history, live_price, reason="Exit trigger"):
-    """Closes an open position, updates portfolio cash and appends to trade_history."""
+PAPER_FEE_RATE = 0.001
+
+
+def flatten_position_internal(symbol, portfolio, trade_history, live_price, reason="Exit trigger", fee_rate=PAPER_FEE_RATE):
+    """Closes an open position, updates portfolio cash deducting 0.1% Spot commission and appends to trade_history."""
     sym = symbol.strip().upper()
     positions = list(portfolio.get("positions", []))
     pos = next((p for p in positions if p["symbol"] == sym), None)
@@ -123,11 +126,17 @@ def flatten_position_internal(symbol, portfolio, trade_history, live_price, reas
     qty = float(pos["qty"])
     entry_price = float(pos["entry_price"])
     notional = round(qty * live_price, 2)
-    pnl = round((live_price - entry_price) * qty, 4)
-    pnl_pct = round(((live_price - entry_price) / entry_price) * 100.0, 2)
+    sell_fee = round(notional * float(fee_rate), 4)
+    entry_fee = float(pos.get("entry_fee", 0.0))
+    total_commission = round(entry_fee + sell_fee, 4)
+
+    gross_pnl = round((live_price - entry_price) * qty, 4)
+    net_pnl = round(gross_pnl - sell_fee - entry_fee, 2)
+    cost_basis = entry_price * qty
+    pnl_pct = round((net_pnl / cost_basis) * 100.0, 2) if cost_basis > 0 else 0.0
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    cash = round(float(portfolio.get("cash", 0.0)) + notional, 2)
+    cash = round(float(portfolio.get("cash", 0.0)) + notional - sell_fee, 2)
     remaining_positions = [p for p in positions if p["symbol"] != sym]
     pos_val = sum(p["qty"] * p.get("current_price", p["entry_price"]) for p in remaining_positions)
     port_val = round(cash + pos_val, 2)
@@ -149,12 +158,16 @@ def flatten_position_internal(symbol, portfolio, trade_history, live_price, reas
         "qty": qty,
         "price": live_price,
         "notional": notional,
-        "pnl": round(pnl, 2),
+        "gross_pnl": round(gross_pnl, 2),
+        "pnl": net_pnl,
         "pnl_pct": pnl_pct,
+        "fee": sell_fee,
+        "commission": total_commission,
+        "fee_rate": float(fee_rate),
         "status": "FILLED",
         "mode": portfolio.get("mode", "PAPER"),
         "timestamp": now_iso,
-        "why": f"Auto-Flatten [{reason}]: Realized PnL ${pnl:+.2f} ({pnl_pct:+.2f}%)",
+        "why": f"Auto-Flatten [{reason}]: Net PnL ${net_pnl:+.2f} ({pnl_pct:+.2f}%) after ${total_commission:.4f} fees",
     }
     return updated_portfolio, trade_record
 
