@@ -14,6 +14,11 @@ import uuid
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 DEFAULT_EXCEL_PATH = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Crypto.xlsx")
 DEFAULT_HISTORY_PATH = os.path.join(TRADER_DIR, "trade_history.json")
@@ -21,23 +26,8 @@ DEFAULT_CONFIG_PATH = os.path.join(TRADER_DIR, "config.json")
 DEFAULT_PORTFOLIO_PATH = os.path.join(TRADER_DIR, "portfolio.json")
 DEFAULT_PRICES_PATH = os.path.join(TRADER_DIR, "prices.json")
 
-
-def load_json(filepath, default=None):
-    """Carga de forma segura un archivo JSON."""
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return default
-    return default
-
-
-def save_json(filepath, data):
-    """Guarda datos estructurados en formato JSON con formato legible."""
-    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+load_json = load_json_safe
+save_json = write_json_atomic
 
 
 def is_closed_trade(trade):

@@ -19,10 +19,13 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 WATCHLIST_FILE = os.path.join(TRADER_DIR, "watchlist.json")
 PAIRS_FILE = os.path.join(TRADER_DIR, "pairs.txt")
@@ -40,174 +43,14 @@ DEFAULT_PAIRS = [
     "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "NEARUSDT", "SUIUSDT"
 ]
 
-FALLBACK_WHALE_DATA = {
-    "BTCUSDT": {
-        "symbol": "BTCUSDT",
-        "funding_rate": 0.000040,
-        "mark_price": 96500.0,
-        "annualized_rate_pct": 4.38,
-        "top_trader_long_pct": 67.4,
-        "top_trader_short_pct": 32.6,
-        "long_short_ratio": 2.07,
-        "top_account_long_pct": 78.1,
-        "top_account_short_pct": 21.9,
-        "top_account_ls_ratio": 3.57,
-        "open_interest": 98270.5,
-        "open_interest_usdt": 9483103250.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Whales strongly net-long (67.4% positions / ratio 2.07). Trend continuation likely."
-    },
-    "ETHUSDT": {
-        "symbol": "ETHUSDT",
-        "funding_rate": 0.000025,
-        "mark_price": 3190.0,
-        "annualized_rate_pct": 2.74,
-        "top_trader_long_pct": 62.1,
-        "top_trader_short_pct": 37.9,
-        "long_short_ratio": 1.64,
-        "top_account_long_pct": 65.0,
-        "top_account_short_pct": 35.0,
-        "top_account_ls_ratio": 1.86,
-        "open_interest": 2320000.0,
-        "open_interest_usdt": 7400800000.0,
-        "sentiment": "MODERATE_LONG_BIAS",
-        "trade_bias": "LONG",
-        "signal": "Moderate top trader long bias with low funding overhead."
-    },
-    "SOLUSDT": {
-        "symbol": "SOLUSDT",
-        "funding_rate": 0.000065,
-        "mark_price": 218.0,
-        "annualized_rate_pct": 7.12,
-        "top_trader_long_pct": 71.5,
-        "top_trader_short_pct": 28.5,
-        "long_short_ratio": 2.51,
-        "top_account_long_pct": 74.2,
-        "top_account_short_pct": 25.8,
-        "top_account_ls_ratio": 2.88,
-        "open_interest": 6540000.0,
-        "open_interest_usdt": 1425720000.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Major whale positioning (71.5% long). High momentum breakout potential."
-    },
-    "DOGEUSDT": {
-        "symbol": "DOGEUSDT",
-        "funding_rate": -0.000015,
-        "mark_price": 0.39,
-        "annualized_rate_pct": -1.64,
-        "top_trader_long_pct": 58.2,
-        "top_trader_short_pct": 41.8,
-        "long_short_ratio": 1.39,
-        "top_account_long_pct": 61.0,
-        "top_account_short_pct": 39.0,
-        "top_account_ls_ratio": 1.56,
-        "open_interest": 1200000000.0,
-        "open_interest_usdt": 468000000.0,
-        "sentiment": "NEGATIVE_FUNDING_SQUEEZE",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Negative funding rate detected. Shorts paying longs, prime short squeeze condition."
-    },
-    "BNBUSDT": {
-        "symbol": "BNBUSDT",
-        "funding_rate": 0.000060,
-        "mark_price": 645.0,
-        "annualized_rate_pct": 6.57,
-        "top_trader_long_pct": 53.0,
-        "top_trader_short_pct": 47.0,
-        "long_short_ratio": 1.13,
-        "top_account_long_pct": 54.0,
-        "top_account_short_pct": 46.0,
-        "top_account_ls_ratio": 1.17,
-        "open_interest": 450000.0,
-        "open_interest_usdt": 290250000.0,
-        "sentiment": "NEUTRAL_FLOW",
-        "trade_bias": "NEUTRAL",
-        "signal": "Balanced long/short positioning across major derivatives accounts."
-    },
-    "AVAXUSDT": {
-        "symbol": "AVAXUSDT",
-        "funding_rate": 0.000085,
-        "mark_price": 34.5,
-        "annualized_rate_pct": 9.31,
-        "top_trader_long_pct": 70.2,
-        "top_trader_short_pct": 29.8,
-        "long_short_ratio": 2.36,
-        "top_account_long_pct": 72.0,
-        "top_account_short_pct": 28.0,
-        "top_account_ls_ratio": 2.57,
-        "open_interest": 4200000.0,
-        "open_interest_usdt": 144900000.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Whales heavily clustered on long side (70.2% / ratio 2.36). Bullish trend support."
-    },
-    "LINKUSDT": {
-        "symbol": "LINKUSDT",
-        "funding_rate": 0.000075,
-        "mark_price": 14.8,
-        "annualized_rate_pct": 8.21,
-        "top_trader_long_pct": 69.8,
-        "top_trader_short_pct": 30.2,
-        "long_short_ratio": 2.31,
-        "top_account_long_pct": 71.5,
-        "top_account_short_pct": 28.5,
-        "top_account_ls_ratio": 2.51,
-        "open_interest": 7500000.0,
-        "open_interest_usdt": 111000000.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Whales heavily clustered on long side (69.8% / ratio 2.31). Bullish trend support."
-    },
-    "NEARUSDT": {
-        "symbol": "NEARUSDT",
-        "funding_rate": 0.000100,
-        "mark_price": 6.4,
-        "annualized_rate_pct": 10.95,
-        "top_trader_long_pct": 71.8,
-        "top_trader_short_pct": 28.2,
-        "long_short_ratio": 2.55,
-        "top_account_long_pct": 73.0,
-        "top_account_short_pct": 27.0,
-        "top_account_ls_ratio": 2.70,
-        "open_interest": 15000000.0,
-        "open_interest_usdt": 96000000.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Whales heavily clustered on long side (71.8% / ratio 2.55). Bullish trend support."
-    },
-    "SUIUSDT": {
-        "symbol": "SUIUSDT",
-        "funding_rate": 0.000100,
-        "mark_price": 3.15,
-        "annualized_rate_pct": 10.95,
-        "top_trader_long_pct": 69.1,
-        "top_trader_short_pct": 30.9,
-        "long_short_ratio": 2.24,
-        "top_account_long_pct": 71.0,
-        "top_account_short_pct": 29.0,
-        "top_account_ls_ratio": 2.45,
-        "open_interest": 32000000.0,
-        "open_interest_usdt": 100800000.0,
-        "sentiment": "WHALE_HEAVY_LONG",
-        "trade_bias": "STRONG_LONG",
-        "signal": "Whales heavily clustered on long side (69.1% / ratio 2.24). Bullish trend support."
-    }
-}
-
 
 def load_target_pairs():
     """Load target symbols from watchlist.json or pairs.txt."""
-    if os.path.exists(WATCHLIST_FILE):
-        try:
-            with open(WATCHLIST_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                hits = data.get("hits", [])
-                if hits:
-                    return [h.get("symbol") for h in hits if isinstance(h, dict) and h.get("symbol")]
-        except Exception:
-            pass
+    data = load_json_safe(WATCHLIST_FILE)
+    if isinstance(data, dict):
+        hits = data.get("hits", [])
+        if hits:
+            return [h.get("symbol") for h in hits if isinstance(h, dict) and h.get("symbol")]
 
     if os.path.exists(PAIRS_FILE):
         try:
@@ -223,17 +66,14 @@ def load_target_pairs():
 
 def fetch_bulk_premium_indices():
     """Fetch current funding rate, mark price, index price, and next funding time for all pairs in 1 call."""
-    req = urllib.request.Request(FAPI_PREMIUM_URL, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if isinstance(raw, list):
-                lookup = {}
-                for item in raw:
-                    sym = item.get("symbol")
-                    if sym:
-                        lookup[sym] = item
-                return lookup
+        raw = get_http_client().get_json(
+            FAPI_PREMIUM_URL,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
+        )
+        if isinstance(raw, list):
+            return {item["symbol"]: item for item in raw if item.get("symbol")}
     except Exception:
         pass
     return {}
@@ -249,15 +89,17 @@ def fetch_symbol_funding(symbol, bulk_cache=None):
         return rate, mark, next_funding_ms
 
     url = f"{FAPI_FUNDING_URL}?symbol={symbol}&limit=3"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if raw and isinstance(raw, list):
-                latest = raw[-1]
-                rate = float(latest.get("fundingRate", 0.0))
-                mark = float(latest.get("markPrice", 0.0))
-                return rate, mark, None
+        raw = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
+        )
+        if raw and isinstance(raw, list):
+            latest = raw[-1]
+            rate = float(latest.get("fundingRate", 0.0))
+            mark = float(latest.get("markPrice", 0.0))
+            return rate, mark, None
     except Exception:
         pass
     return None, None, None
@@ -266,16 +108,18 @@ def fetch_symbol_funding(symbol, bulk_cache=None):
 def fetch_symbol_top_ls(symbol):
     """Query Binance Futures top trader long/short position ratio."""
     url = f"{FAPI_TOP_LS_POSITION}?symbol={symbol}&period=5m&limit=3"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if raw and isinstance(raw, list):
-                latest = raw[-1]
-                long_pct = float(latest.get("longAccount", 0.5)) * 100.0
-                short_pct = float(latest.get("shortAccount", 0.5)) * 100.0
-                ratio = float(latest.get("longShortRatio", 1.0))
-                return long_pct, short_pct, ratio
+        raw = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
+        )
+        if raw and isinstance(raw, list):
+            latest = raw[-1]
+            long_pct = float(latest.get("longAccount", 0.5)) * 100.0
+            short_pct = float(latest.get("shortAccount", 0.5)) * 100.0
+            ratio = float(latest.get("longShortRatio", 1.0))
+            return long_pct, short_pct, ratio
     except Exception:
         pass
     return None, None, None
@@ -284,16 +128,18 @@ def fetch_symbol_top_ls(symbol):
 def fetch_symbol_top_account_ls(symbol):
     """Query Binance Futures top trader long/short account ratio."""
     url = f"{FAPI_TOP_LS_ACCOUNT}?symbol={symbol}&period=5m&limit=3"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if raw and isinstance(raw, list):
-                latest = raw[-1]
-                long_pct = float(latest.get("longAccount", 0.5)) * 100.0
-                short_pct = float(latest.get("shortAccount", 0.5)) * 100.0
-                ratio = float(latest.get("longShortRatio", 1.0))
-                return long_pct, short_pct, ratio
+        raw = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
+        )
+        if raw and isinstance(raw, list):
+            latest = raw[-1]
+            long_pct = float(latest.get("longAccount", 0.5)) * 100.0
+            short_pct = float(latest.get("shortAccount", 0.5)) * 100.0
+            ratio = float(latest.get("longShortRatio", 1.0))
+            return long_pct, short_pct, ratio
     except Exception:
         pass
     return None, None, None
@@ -302,12 +148,14 @@ def fetch_symbol_top_account_ls(symbol):
 def fetch_symbol_open_interest(symbol):
     """Query Binance Futures open interest."""
     url = f"{FAPI_OPEN_INTEREST}?symbol={symbol}"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if raw and isinstance(raw, dict):
-                return float(raw.get("openInterest", 0.0))
+        raw = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
+        )
+        if raw and isinstance(raw, dict):
+            return float(raw.get("openInterest", 0.0))
     except Exception:
         pass
     return None
@@ -417,17 +265,24 @@ def analyze_whale_metrics(
 
 
 def track_whales(symbols=None, offline_file=None):
-    """Collects and analyzes whale metrics across requested symbols."""
-    if offline_file and os.path.exists(offline_file):
-        try:
-            with open(offline_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data
-        except Exception as e:
-            print(f"[whale] Offline load error: {e}", file=sys.stderr)
+    """Collects and analyzes whale metrics across requested symbols without fabricated fallback data."""
+    if offline_file:
+        data = load_json_safe(offline_file)
+        if data is not None:
+            return data
+        print(f"[whale] Offline load error: missing or invalid fixture {offline_file}", file=sys.stderr)
+        return {
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "exchange": "binance_futures",
+            "tracked_symbols": 0,
+            "offline": True,
+            "error": f"Invalid offline fixture: {offline_file}",
+            "metrics": {},
+        }
 
     target_pairs = symbols if symbols else load_target_pairs()
     results = {}
+    failed_symbols = []
 
     # 1. Fetch bulk premium index cache in 1 call (fastest path)
     bulk_cache = fetch_bulk_premium_indices()
@@ -446,7 +301,7 @@ def track_whales(symbols=None, offline_file=None):
             except Exception:
                 raw_data_map[sym] = None
 
-    # 3. Analyze metrics or fall back gracefully
+    # 3. Analyze real telemetry; record failures transparently instead of injecting fake ratios
     for sym in target_pairs:
         raw = raw_data_map.get(sym)
         if raw and raw["funding_rate"] is not None and raw["pos_long"] is not None:
@@ -464,40 +319,26 @@ def track_whales(symbols=None, offline_file=None):
                 next_funding_time_ms=raw["next_funding_ms"]
             )
             results[sym] = metrics
-        elif sym in FALLBACK_WHALE_DATA:
-            results[sym] = FALLBACK_WHALE_DATA[sym].copy()
         else:
-            # Fallback neutral synthetic
-            results[sym] = {
-                "symbol": sym,
-                "funding_rate": 0.000010,
-                "mark_price": 0.0,
-                "annualized_rate_pct": 1.09,
-                "top_trader_long_pct": 52.0,
-                "top_trader_short_pct": 48.0,
-                "long_short_ratio": 1.08,
-                "sentiment": "NEUTRAL_FLOW",
-                "trade_bias": "NEUTRAL",
-                "signal": "Normal flow equilibrium."
-            }
+            failed_symbols.append(sym)
 
     payload = {
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "exchange": "binance_futures",
         "tracked_symbols": len(results),
+        "offline": len(results) == 0,
+        "failed_symbols": failed_symbols,
         "metrics": results
     }
+    if len(results) == 0:
+        payload["error"] = "Binance Futures telemetry API unreachable"
 
     return payload
 
 
 def save_whale_data(payload, filepath=WHALE_OUTPUT_FILE):
-    """Save whale tracking output to trader/whale.json."""
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    temp_path = filepath + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(temp_path, filepath)
+    """Save whale tracking output to trader/whale.json atomically."""
+    write_json_atomic(filepath, payload)
 
 
 def print_whale_table(payload):
@@ -570,7 +411,7 @@ def main():
     else:
         print_whale_table(payload)
 
-    sys.exit(0)
+    sys.exit(1 if payload.get("offline") else 0)
 
 
 if __name__ == "__main__":

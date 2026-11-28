@@ -14,8 +14,15 @@ import datetime
 import json
 import math
 import os
+import sys
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Optional
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import load_json_safe, write_json_atomic
 
 CRYPTO_PRECISION = {
     "BTCUSDT": 5,
@@ -388,11 +395,7 @@ def size_trade(
 
 
 def _atomic_write_json(path: str, data: Any) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, path)
+    write_json_atomic(path, data)
 
 
 def main() -> None:

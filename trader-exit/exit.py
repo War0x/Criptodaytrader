@@ -11,10 +11,13 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 CONFIG_PATH = os.path.join(TRADER_DIR, "config.json")
 ENTRY_PATH = os.path.join(TRADER_DIR, "entry.json")
@@ -25,13 +28,10 @@ USER_AGENT = "BinanceCryptoTraderSwarm/1.0"
 
 
 def fetch_klines(symbol: str, interval: str = "5m", limit: int = 50):
-    """Fetch klines from Binance public REST API."""
+    """Fetch klines from Binance public REST API via Keep-Alive."""
     url = f"{BINANCE_API}/klines?symbol={symbol.upper()}&interval={interval}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data
+        return get_http_client().get_json(url, headers={"User-Agent": USER_AGENT}, timeout=10.0)
     except Exception:
         return None
 
@@ -65,59 +65,84 @@ def calculate_precision(price: float) -> int:
         return 6
 
 
-def plan_exit(symbol: str = None, entry_price: float = None, stop_mode: str = "auto", custom_stop: float = None):
+def plan_exit(
+    symbol: str = None,
+    entry_price: float = None,
+    stop_mode: str = "auto",
+    custom_stop: float = None,
+    offline_file: str = None,
+):
     """
     Formulates bracket exit rules with dynamic stop loss and targets (1.5x and 2.5x risk).
+    Returns explicit offline error dict instead of fabricating synthetic candles if API is unreachable.
     """
     # 1. Resolve symbol and entry price
     if symbol is None or entry_price is None:
-        if os.path.exists(ENTRY_PATH):
-            try:
-                with open(ENTRY_PATH, "r", encoding="utf-8") as f:
-                    entry_doc = json.load(f)
-                    doc_sym = entry_doc.get("symbol")
-                    if symbol is None and doc_sym:
-                        symbol = doc_sym
-                        if entry_price is None and entry_doc.get("price"):
-                            entry_price = float(entry_doc.get("price"))
-                    elif symbol is not None and doc_sym and doc_sym.upper() == symbol.upper():
-                        if entry_price is None and entry_doc.get("price"):
-                            entry_price = float(entry_doc.get("price"))
-            except Exception:
-                pass
+        entry_doc = load_json_safe(ENTRY_PATH)
+        if isinstance(entry_doc, dict):
+            doc_sym = entry_doc.get("symbol")
+            if symbol is None and doc_sym:
+                symbol = doc_sym
+                if entry_price is None and entry_doc.get("price"):
+                    entry_price = float(entry_doc.get("price"))
+            elif symbol is not None and doc_sym and doc_sym.upper() == symbol.upper():
+                if entry_price is None and entry_doc.get("price"):
+                    entry_price = float(entry_doc.get("price"))
 
     if symbol is None:
         symbol = "SOLUSDT"
 
     # 2. Fetch recent bars for ATR and Swing Low calculations
-    klines_5m = fetch_klines(symbol, interval="5m", limit=40)
-    bars = []
-    if klines_5m:
-        for k in klines_5m:
-            bars.append({
-                "open": float(k[1]),
-                "high": float(k[2]),
-                "low": float(k[3]),
-                "close": float(k[4]),
-                "volume": float(k[5]),
-            })
+    if offline_file:
+        klines_5m = load_json_safe(offline_file)
+        if isinstance(klines_5m, dict):
+            klines_5m = klines_5m.get("klines") or klines_5m.get(symbol.upper())
+    else:
+        klines_5m = fetch_klines(symbol, interval="5m", limit=40)
 
-    if not bars:
-        # Fallback synthetic bars
-        base = entry_price or 80.0
-        bars = [{"high": base * 1.005, "low": base * 0.995, "close": base, "volume": 1000} for _ in range(20)]
+    bars = []
+    if isinstance(klines_5m, list):
+        for k in klines_5m:
+            if isinstance(k, dict) and {"high", "low", "close"}.issubset(k.keys()):
+                bars.append({
+                    "open": float(k.get("open", k["close"])),
+                    "high": float(k["high"]),
+                    "low": float(k["low"]),
+                    "close": float(k["close"]),
+                    "volume": float(k.get("volume", 0.0)),
+                })
+            elif isinstance(k, (list, tuple)) and len(k) >= 6:
+                bars.append({
+                    "open": float(k[1]),
+                    "high": float(k[2]),
+                    "low": float(k[3]),
+                    "close": float(k[4]),
+                    "volume": float(k[5]),
+                })
+
+    if not bars and not (entry_price and entry_price > 0 and custom_stop and custom_stop > 0):
+        iso_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {
+            "created_by": "trader-exit",
+            "created_at": iso_time,
+            "symbol": symbol.upper(),
+            "side": "BUY",
+            "status": "offline",
+            "offline": True,
+            "error": "Binance klines API unreachable; pass --offline FILE or explicit --entry & --stop" if not offline_file else f"Invalid offline klines fixture: {offline_file}",
+        }
 
     if entry_price is None or entry_price <= 0:
         entry_price = bars[-1]["close"]
 
     precision = calculate_precision(entry_price)
-    atr = calculate_atr(bars, period=14)
+    atr = calculate_atr(bars, period=14) if bars else 0.0
     if atr <= 0:
-        atr = entry_price * 0.008  # 0.8% fallback ATR proxy
+        atr = entry_price * 0.008  # Used only when real bar range collapses or explicit custom stop given
 
     # 3. Calculate Stop Loss
-    recent_lows = [b["low"] for b in bars[-15:]]
-    swing_low = min(recent_lows) if recent_lows else entry_price - (atr * 1.5)
+    recent_lows = [b["low"] for b in bars[-15:]] if bars else []
+    swing_low = min(recent_lows) if recent_lows else (custom_stop or (entry_price - (atr * 1.5)))
 
     if custom_stop and custom_stop > 0:
         stop_price = custom_stop
@@ -215,10 +240,8 @@ def plan_exit(symbol: str = None, entry_price: float = None, stop_mode: str = "a
 
 
 def save_plan(plan_data: dict, path: str = PLAN_PATH):
-    """Write plan to trader/plan.json."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(plan_data, f, indent=2)
+    """Write plan to trader/plan.json atomically."""
+    write_json_atomic(path, plan_data)
     return path
 
 
@@ -229,6 +252,7 @@ def main():
     parser.add_argument("--entry", "-e", type=float, default=None, help="Entry price")
     parser.add_argument("--stop-mode", type=str, default="auto", choices=["auto", "swing_low", "atr"], help="Stop method")
     parser.add_argument("--stop", type=float, default=None, help="Explicit stop-loss price")
+    parser.add_argument("--offline", type=str, default=None, help="Offline JSON klines fixture")
     parser.add_argument("--write", "-w", action="store_true", default=True, help="Save to trader/plan.json")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
@@ -243,7 +267,20 @@ def main():
             print("No plan.json found.")
             sys.exit(1)
 
-    plan = plan_exit(symbol=args.symbol, entry_price=args.entry, stop_mode=args.stop_mode, custom_stop=args.stop)
+    plan = plan_exit(
+        symbol=args.symbol,
+        entry_price=args.entry,
+        stop_mode=args.stop_mode,
+        custom_stop=args.stop,
+        offline_file=args.offline,
+    )
+
+    if plan.get("status") == "offline":
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(f"[exit] OFFLINE: {plan.get('error')}", file=sys.stderr)
+        sys.exit(1)
 
     if args.write:
         save_plan(plan)

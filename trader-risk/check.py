@@ -21,8 +21,12 @@ import hashlib
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe
 
 DEFAULT_CONFIG = {
     "budget": 100.0,
@@ -39,15 +43,7 @@ DEFAULT_CONFIG = {
     "slippage_tolerance_pct": 0.2,
 }
 
-
-def load_json(path, default=None):
-    if not path or not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+load_json = load_json_safe
 
 
 def fingerprint_order(order):
@@ -61,16 +57,18 @@ def fetch_binance_spread(symbol, timeout=3.0):
     """Optional online spread check using Binance public orderbook depth."""
     try:
         url = f"https://api.binance.com/api/v3/depth?symbol={symbol.upper()}&limit=5"
-        req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoTrader/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            bids = data.get("bids", [])
-            asks = data.get("asks", [])
-            if bids and asks:
-                best_bid = float(bids[0][0])
-                best_ask = float(asks[0][0])
-                spread_pct = ((best_ask - best_bid) / best_bid) * 100.0
-                return spread_pct, best_bid, best_ask
+        data = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoTrader/1.0"},
+            timeout=timeout,
+        )
+        bids = data.get("bids", [])
+        asks = data.get("asks", [])
+        if bids and asks:
+            best_bid = float(bids[0][0])
+            best_ask = float(asks[0][0])
+            spread_pct = ((best_ask - best_bid) / best_bid) * 100.0
+            return spread_pct, best_bid, best_ask
     except Exception:
         pass
     return None, None, None

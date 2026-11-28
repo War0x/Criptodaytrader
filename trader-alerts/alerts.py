@@ -19,30 +19,19 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
 
 BINANCE_PRICE_URL = "https://api.binance.com/api/v3/ticker/price"
 BINANCE_24HR_URL = "https://api.binance.com/api/v3/ticker/24hr"
 
-
-def load_json(path, default=None):
-    if not path or not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-
-def write_json(path, data):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+load_json = load_json_safe
+write_json = write_json_atomic
 
 
 def format_price(price):
@@ -67,10 +56,12 @@ def fetch_binance_price(symbol, timeout=4.0):
     sym = symbol.strip().upper()
     url = f"{BINANCE_PRICE_URL}?symbol={sym}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoAlerts/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return float(data.get("price"))
+        data = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoAlerts/1.0"},
+            timeout=timeout,
+        )
+        return float(data.get("price"))
     except Exception:
         return None
 
@@ -95,17 +86,18 @@ def fetch_multiple_prices(symbols, timeout=5.0, offline_dir=None):
 
     # Batch fetch from Binance
     try:
-        url = BINANCE_PRICE_URL
-        req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoAlerts/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            sym_set = {s.strip().upper() for s in symbols}
-            for item in data:
-                sym = item.get("symbol", "").upper()
-                if sym in sym_set:
-                    prices[sym] = float(item.get("price", 0.0))
-            if len(prices) == len(symbols):
-                return prices
+        data = get_http_client().get_json(
+            BINANCE_PRICE_URL,
+            headers={"User-Agent": "BinanceCryptoAlerts/1.0"},
+            timeout=timeout,
+        )
+        sym_set = {s.strip().upper() for s in symbols}
+        for item in data:
+            sym = item.get("symbol", "").upper()
+            if sym in sym_set:
+                prices[sym] = float(item.get("price", 0.0))
+        if len(prices) == len(symbols):
+            return prices
     except Exception:
         pass
 

@@ -13,10 +13,13 @@ import os
 import random
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 PLAN_PATH = os.path.join(TRADER_DIR, "plan.json")
 ENTRY_PATH = os.path.join(TRADER_DIR, "entry.json")
@@ -41,13 +44,10 @@ def get_price_precision(price: float) -> int:
 
 
 def fetch_historical_klines(symbol: str, interval: str = "5m", limit: int = 1000):
-    """Fetch 500-1000 historical 5m bars from Binance."""
+    """Fetch 500-1000 historical 5m bars from Binance via Keep-Alive."""
     url = f"{BINANCE_API}/klines?symbol={symbol.upper()}&interval={interval}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data
+        return get_http_client().get_json(url, headers={"User-Agent": USER_AGENT}, timeout=12.0)
     except Exception:
         return None
 
@@ -92,7 +92,8 @@ def build_ratio_pool(klines):
 
 
 def run_monte_carlo(symbol: str = None, entry: float = None, stop: float = None, target: float = None,
-                     side: str = None, replays: int = 10000, horizon_bars: int = 48, seed: int = 42):
+                     side: str = None, replays: int = 10000, horizon_bars: int = 48, seed: int = 42,
+                     offline_file: str = None):
     """
     Runs 10,000 bootstrap simulations of 48 candles (4 hours of day trading).
     Calculates empirical probability of Target vs Stop, expected drawdown, and win rate.
@@ -101,43 +102,59 @@ def run_monte_carlo(symbol: str = None, entry: float = None, stop: float = None,
     resolved_side = (side or "BUY").upper()
 
     # 1. Resolve parameters from plan.json if not provided
-    if os.path.exists(PLAN_PATH):
-        try:
-            with open(PLAN_PATH, "r", encoding="utf-8") as f:
-                p = json.load(f)
-                plan_sym = p.get("symbol")
-                # If symbol not specified or matches plan's symbol, take plan parameters
-                if symbol is None or (plan_sym and symbol.upper() == plan_sym.upper()):
-                    symbol = symbol or plan_sym or "DOGEUSDT"
-                    if entry is None and p.get("entry"):
-                        entry = float(p.get("entry"))
-                    if stop is None and p.get("stop"):
-                        stop = float(p.get("stop"))
-                    if target is None:
-                        target = float(p.get("target_1r") or p.get("target") or 0.0) or None
-                    if p.get("reward_risk"):
-                        reward_risk = float(p.get("reward_risk"))
-                    if side is None and p.get("side"):
-                        resolved_side = str(p.get("side")).upper()
-        except Exception:
-            pass
+    p = load_json_safe(PLAN_PATH)
+    if isinstance(p, dict):
+        plan_sym = p.get("symbol")
+        if symbol is None or (plan_sym and symbol.upper() == plan_sym.upper()):
+            symbol = symbol or plan_sym or "DOGEUSDT"
+            if entry is None and p.get("entry"):
+                entry = float(p.get("entry"))
+            if stop is None and p.get("stop"):
+                stop = float(p.get("stop"))
+            if target is None:
+                target = float(p.get("target_1r") or p.get("target") or 0.0) or None
+            if p.get("reward_risk"):
+                reward_risk = float(p.get("reward_risk"))
+            if side is None and p.get("side"):
+                resolved_side = str(p.get("side")).upper()
 
     symbol = (symbol or "DOGEUSDT").upper()
 
-    # 2. Fetch historical klines
+    # 2. Fetch historical klines (live or explicit --offline)
     random.seed(seed)
-    klines = fetch_historical_klines(symbol, interval="5m", limit=1000)
+    if offline_file:
+        klines = load_json_safe(offline_file)
+        if isinstance(klines, dict):
+            klines = klines.get("klines") or klines.get(symbol)
+    else:
+        klines = fetch_historical_klines(symbol, interval="5m", limit=1000)
+
+    if (not klines or len(klines) < 20) and (entry is None or entry <= 0):
+        iso_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {
+            "created_by": "trader-timemachine",
+            "created_at": iso_time,
+            "symbol": symbol,
+            "status": "offline",
+            "offline": True,
+            "error": "Binance historical klines unreachable (pass --offline FILE or --entry PRICE)",
+        }
+
     pool = build_ratio_pool(klines)
 
-    # If entry still missing, get from latest candle close
+    # If entry still missing (offline unit call with explicit bars or entry): resolve from last kline
     if entry is None or entry <= 0:
-        if klines and len(klines) > 0:
-            try:
-                entry = float(klines[-1][4])
-            except Exception:
-                entry = 80.0
-        else:
-            entry = 80.0
+        try:
+            entry = float(klines[-1][4])
+        except Exception:
+            return {
+                "created_by": "trader-timemachine",
+                "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "symbol": symbol,
+                "status": "offline",
+                "offline": True,
+                "error": "Could not resolve entry price from historical klines",
+            }
 
     # Sanitize stop and target boundaries
     if resolved_side == "SELL":
@@ -385,10 +402,8 @@ def print_ascii_chart(result):
 
 
 def save_timemachine(data: dict, path: str = TIMEMACHINE_PATH):
-    """Save results to trader/timemachine.json."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    """Save results to trader/timemachine.json atomically."""
+    write_json_atomic(path, data)
     return path
 
 
@@ -403,6 +418,7 @@ def main():
     parser.add_argument("--replays", "-n", type=int, default=10000, help="Replay count (default: 10000)")
     parser.add_argument("--horizon", type=int, default=48, help="Horizon in 5m bars (default: 48 = 4h)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--offline", type=str, default=None, help="Offline JSON klines fixture")
     parser.add_argument("--write", "-w", action="store_true", default=True, help="Save to trader/timemachine.json")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
@@ -410,16 +426,13 @@ def main():
 
     # If chart command called without custom simulation overrides, display existing file if present
     if args.command == "chart" and args.symbol is None and args.entry is None and os.path.exists(TIMEMACHINE_PATH):
-        try:
-            with open(TIMEMACHINE_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
+        data = load_json_safe(TIMEMACHINE_PATH)
+        if isinstance(data, dict):
             if args.json:
                 print(json.dumps(data, indent=2))
             else:
                 print_ascii_chart(data)
             sys.exit(0)
-        except Exception:
-            pass
 
     data = run_monte_carlo(
         symbol=args.symbol,
@@ -429,8 +442,16 @@ def main():
         side=args.side,
         replays=args.replays,
         horizon_bars=args.horizon,
-        seed=args.seed
+        seed=args.seed,
+        offline_file=args.offline,
     )
+
+    if data.get("status") == "offline":
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"[timemachine] OFFLINE: {data.get('error')}", file=sys.stderr)
+        sys.exit(1)
 
     if args.write:
         save_timemachine(data)

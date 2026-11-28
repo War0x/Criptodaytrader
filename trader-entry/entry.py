@@ -11,10 +11,13 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 CONFIG_PATH = os.path.join(TRADER_DIR, "config.json")
 WATCHLIST_PATH = os.path.join(TRADER_DIR, "watchlist.json")
@@ -32,70 +35,57 @@ USER_AGENT = "BinanceCryptoTraderSwarm/1.0"
 
 
 def fetch_klines(symbol: str, interval: str = "5m", limit: int = 50):
-    """Fetch klines from Binance public REST API with endpoint fallbacks."""
+    """Fetch klines from Binance public REST API with endpoint fallbacks via Keep-Alive."""
     symbol_clean = symbol.upper().strip()
+    client = get_http_client()
     for base_url in BINANCE_ENDPOINTS:
         url = f"{base_url}/klines?symbol={symbol_clean}&interval={interval}&limit={limit}"
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    if isinstance(data, list) and len(data) > 0:
-                        return data
+            data = client.get_json(url, headers={"User-Agent": USER_AGENT}, timeout=6.0)
+            if isinstance(data, list) and len(data) > 0:
+                return data
         except Exception:
             continue
     return None
 
 
-def get_cached_price(symbol: str) -> float:
-    """Retrieve fallback baseline price from watchlist.json or known defaults."""
-    sym = symbol.upper().strip()
-    if os.path.exists(WATCHLIST_PATH):
-        try:
-            with open(WATCHLIST_PATH, "r", encoding="utf-8") as f:
-                wl = json.load(f)
-                hits = wl.get("hits", [])
-                for hit in hits:
-                    if isinstance(hit, dict) and hit.get("symbol") == sym:
-                        p = hit.get("price")
-                        if p and float(p) > 0:
-                            return float(p)
-        except Exception:
-            pass
+def load_offline_klines(offline_file: str, symbol: str):
+    """Load klines strictly from an explicit --offline JSON fixture."""
+    raw = load_json_safe(offline_file)
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        if "klines" in raw and isinstance(raw["klines"], list):
+            return raw["klines"]
+        if symbol.upper() in raw and isinstance(raw[symbol.upper()], list):
+            return raw[symbol.upper()]
+    return None
 
-    if "BTC" in sym:
-        return 65000.0
-    elif "ETH" in sym:
-        return 2500.0
-    elif "SOL" in sym:
-        return 80.0
-    elif "DOGE" in sym:
-        return 0.065
-    elif "NEAR" in sym:
-        return 3.5
-    elif "BNB" in sym:
-        return 580.0
-    elif "XRP" in sym:
-        return 0.55
-    return 10.0
+
+def get_cached_price(symbol: str) -> float:
+    """Retrieve baseline price from watchlist.json only (returns 0.0 if absent)."""
+    sym = symbol.upper().strip()
+    wl = load_json_safe(WATCHLIST_PATH)
+    if isinstance(wl, dict):
+        for hit in wl.get("hits", []):
+            if isinstance(hit, dict) and hit.get("symbol") == sym:
+                p = hit.get("price")
+                if p and float(p) > 0:
+                    return float(p)
+    return 0.0
 
 
 def get_default_symbol() -> str:
     """Get active symbol from watchlist.json, pairs.txt, or fallback to SOLUSDT."""
-    if os.path.exists(WATCHLIST_PATH):
-        try:
-            with open(WATCHLIST_PATH, "r", encoding="utf-8") as f:
-                wl = json.load(f)
-                hits = wl.get("hits", [])
-                if hits:
-                    first = hits[0]
-                    if isinstance(first, dict):
-                        return first.get("symbol", "SOLUSDT")
-                    elif isinstance(first, str):
-                        return first
-        except Exception:
-            pass
+    wl = load_json_safe(WATCHLIST_PATH)
+    if isinstance(wl, dict):
+        hits = wl.get("hits", [])
+        if hits:
+            first = hits[0]
+            if isinstance(first, dict):
+                return first.get("symbol", "SOLUSDT")
+            if isinstance(first, str):
+                return first
 
     if os.path.exists(PAIRS_PATH):
         try:
@@ -123,36 +113,49 @@ def get_price_precision(price: float) -> int:
         return 6
 
 
-def evaluate_breakout(symbol: str, interval: str = "5m", force_trigger: bool = False, min_vol_ratio: float = 1.0):
+def evaluate_breakout(
+    symbol: str,
+    interval: str = "5m",
+    force_trigger: bool = False,
+    min_vol_ratio: float = 1.0,
+    offline_file: str = None,
+):
     """
     Evaluates 5m and 15m klines to detect breakout above recent resistance.
-    Trigger condition: Breakout candle close above recent range high with above-average volume.
+    Returns explicit offline status without synthetic candles when API is unreachable.
     """
     symbol = symbol.upper().strip()
-    klines_5m = fetch_klines(symbol, interval=interval, limit=50)
-    klines_15m = fetch_klines(symbol, interval="15m", limit=30)
+    if offline_file:
+        klines_5m = load_offline_klines(offline_file, symbol)
+        klines_15m = None
+    else:
+        klines_5m = fetch_klines(symbol, interval=interval, limit=50)
+        klines_15m = fetch_klines(symbol, interval="15m", limit=30)
 
     if not klines_5m or len(klines_5m) < 10:
-        # Generate clean synthetic fallback if API unreachable
-        now_ts = int(time.time() * 1000)
-        base_p = get_cached_price(symbol)
-        klines_5m = []
-        for i in range(30):
-            p = base_p + (i * (base_p * 0.001))
-            klines_5m.append([
-                now_ts - (30 - i) * 300000,
-                str(p),
-                str(p * 1.003),
-                str(p * 0.997),
-                str(p * 1.001),
-                "50000.0",
-                now_ts - (29 - i) * 300000,
-                str(p * 50000.0),
-                "150",
-                "27000.0",
-                str(p * 27000.0),
-                "0"
-            ])
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        return {
+            "created_by": "trader-entry",
+            "symbol": symbol,
+            "setup": "breakout",
+            "side": "buy",
+            "date": now_dt.strftime("%Y-%m-%d"),
+            "status": "offline",
+            "offline": True,
+            "time": now_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "price": 0.0,
+            "level": 0.0,
+            "resistance_5m": 0.0,
+            "resistance_15m": 0.0,
+            "support_5m": 0.0,
+            "interval": interval,
+            "volume": 0.0,
+            "avg_volume": 0.0,
+            "volume_ratio": 0.0,
+            "source": "offline_unavailable",
+            "checked_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "reason": "Binance klines API unreachable (use --offline PATH for replay)" if not offline_file else f"Invalid offline klines fixture: {offline_file}",
+        }
 
     # Parse 5m bars: [open_time, open, high, low, close, volume, close_time, quote_volume, ...]
     bars = []
@@ -239,17 +242,14 @@ def evaluate_breakout(symbol: str, interval: str = "5m", force_trigger: bool = F
 
 def save_entry(entry_data: dict, path: str = ENTRY_PATH):
     """Write entry trigger to entry.json atomically."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(entry_data, f, indent=2)
-    os.replace(tmp_path, path)
+    write_json_atomic(path, entry_data)
     return path
 
 
 def display_entry_summary(entry: dict):
     """Print structured summary box for entry status."""
-    status_symbol = "🟢 TRIGGERED" if entry.get("status") == "triggered" else "🟡 WAITING"
+    status_val = entry.get("status")
+    status_symbol = "🟢 TRIGGERED" if status_val == "triggered" else ("🔴 OFFLINE" if status_val == "offline" else "🟡 WAITING")
     prec = get_price_precision(entry.get("price", 1.0))
     p_val = entry.get("price", 0.0)
     r5_val = entry.get("resistance_5m", 0.0)
@@ -285,23 +285,20 @@ def main():
     parser.add_argument("--min-volume-x", type=float, default=1.0, help="Min volume multiplier for breakout")
     parser.add_argument("--watch-interval", type=int, default=10, help="Polling interval in seconds for watch mode")
     parser.add_argument("--max-checks", type=int, default=0, help="Max iterations for watch mode (0=infinite)")
+    parser.add_argument("--offline", type=str, default=None, help="Offline JSON klines fixture")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
 
     args = parser.parse_args()
 
     # 1. Status command: Read current state from file if present
     if args.command == "status":
-        if os.path.exists(ENTRY_PATH):
-            try:
-                with open(ENTRY_PATH, "r", encoding="utf-8") as f:
-                    entry = json.load(f)
-                if args.json:
-                    print(json.dumps(entry, indent=2))
-                else:
-                    display_entry_summary(entry)
-                sys.exit(0 if entry.get("status") == "triggered" else 1)
-            except Exception:
-                pass
+        entry = load_json_safe(ENTRY_PATH)
+        if isinstance(entry, dict):
+            if args.json:
+                print(json.dumps(entry, indent=2))
+            else:
+                display_entry_summary(entry)
+            sys.exit(0 if entry.get("status") == "triggered" else 1)
 
     symbol = args.symbol or get_default_symbol()
 
@@ -311,7 +308,7 @@ def main():
         print(f"[*] Starting Kline Entry Watcher on {symbol} (Interval: {args.interval})...")
         while True:
             iteration += 1
-            entry = evaluate_breakout(symbol, interval=args.interval, force_trigger=args.force, min_vol_ratio=args.min_volume_x)
+            entry = evaluate_breakout(symbol, interval=args.interval, force_trigger=args.force, min_vol_ratio=args.min_volume_x, offline_file=args.offline)
             if args.write:
                 save_entry(entry)
 
@@ -331,7 +328,7 @@ def main():
             time.sleep(args.watch_interval)
 
     # 3. Check mode: Single execution
-    entry = evaluate_breakout(symbol, interval=args.interval, force_trigger=args.force, min_vol_ratio=args.min_volume_x)
+    entry = evaluate_breakout(symbol, interval=args.interval, force_trigger=args.force, min_vol_ratio=args.min_volume_x, offline_file=args.offline)
 
     if args.write:
         save_entry(entry)

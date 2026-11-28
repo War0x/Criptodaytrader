@@ -17,10 +17,13 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 WATCHLIST_FILE = os.path.join(TRADER_DIR, "watchlist.json")
 CONFIG_FILE = os.path.join(TRADER_DIR, "config.json")
@@ -32,72 +35,55 @@ BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/24hr"
 DEFAULT_ORDER_NOTIONAL_USDT = 50.0  # Max position size for $100 budget
 MAX_ACCEPTABLE_SLIPPAGE_PCT = 0.20  # 0.2% tolerance
 
-FALLBACK_DEPTH = {
-    "bids": [
-        ["0.06568", "250000"], ["0.06567", "310000"], ["0.06566", "180000"],
-        ["0.06565", "420000"], ["0.06564", "550000"], ["0.06563", "290000"],
-        ["0.06562", "380000"], ["0.06561", "190000"], ["0.06560", "650000"]
-    ],
-    "asks": [
-        ["0.06569", "210000"], ["0.06570", "280000"], ["0.06571", "195000"],
-        ["0.06572", "390000"], ["0.06573", "450000"], ["0.06574", "320000"],
-        ["0.06575", "410000"], ["0.06576", "220000"], ["0.06577", "580000"]
-    ]
-}
-
 
 def load_config():
     """Load config.json for risk parameters."""
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
+    cfg = load_json_safe(CONFIG_FILE)
+    if isinstance(cfg, dict):
+        return cfg
     return {"slippage_tolerance_pct": 0.2, "max_position_pct": 50, "budget": 100.0}
 
 
 def get_target_symbol():
     """Extract top candidate symbol from watchlist.json or fallback."""
-    if os.path.exists(WATCHLIST_FILE):
-        try:
-            with open(WATCHLIST_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                hits = data.get("hits", [])
-                if hits and len(hits) > 0:
-                    first = hits[0]
-                    return first.get("symbol") if isinstance(first, dict) else str(first)
-        except Exception:
-            pass
+    data = load_json_safe(WATCHLIST_FILE)
+    if isinstance(data, dict):
+        hits = data.get("hits", [])
+        if hits:
+            first = hits[0]
+            return first.get("symbol") if isinstance(first, dict) else str(first)
     return "BTCUSDT"
 
 
 def fetch_orderbook_depth(symbol, limit=20, offline_file=None):
-    """Fetch L2 depth from Binance public API."""
-    if offline_file and os.path.exists(offline_file):
-        try:
-            with open(offline_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"[analyst] Offline load error: {e}", file=sys.stderr)
+    """Fetch L2 depth from Binance public API or explicit --offline fixture (no fake mock fallback)."""
+    if offline_file:
+        data = load_json_safe(offline_file)
+        if data is None:
+            print(f"[analyst] Offline depth fixture missing or invalid: {offline_file}", file=sys.stderr)
+        return data
 
     url = f"{BINANCE_DEPTH_URL}?symbol={symbol}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=5) as res:
-            return json.loads(res.read().decode("utf-8"))
+        return get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=5.0,
+        )
     except Exception as e:
-        print(f"[analyst] Orderbook fetch failed ({e}), using resilient depth cache.", file=sys.stderr)
-        return FALLBACK_DEPTH
+        print(f"[analyst] Orderbook fetch failed ({e}); no synthetic fallback allowed.", file=sys.stderr)
+        return None
 
 
 def fetch_symbol_ticker(symbol):
     """Fetch single symbol 24hr ticker."""
     url = f"{BINANCE_TICKER_URL}?symbol={symbol}"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoSwarm/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=5) as res:
-            return json.loads(res.read().decode("utf-8"))
+        return get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=5.0,
+        )
     except Exception:
         return None
 
@@ -291,6 +277,8 @@ def analyze_symbol(symbol, offline_file=None, order_size=None):
     max_slippage = float(cfg.get("slippage_tolerance_pct", MAX_ACCEPTABLE_SLIPPAGE_PCT))
 
     depth = fetch_orderbook_depth(symbol, limit=20, offline_file=offline_file)
+    if not depth:
+        return None
     ticker = fetch_symbol_ticker(symbol)
     depth_metrics = calculate_depth_metrics(
         symbol, depth, order_size_usdt=calc_order_size, max_slippage_pct=max_slippage
@@ -302,11 +290,7 @@ def analyze_symbol(symbol, offline_file=None, order_size=None):
 
 def save_analysis(payload, filepath=ANALYSIS_OUTPUT_FILE):
     """Save analysis report to trader/market_analysis.json."""
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    temp_path = filepath + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(temp_path, filepath)
+    write_json_atomic(filepath, payload)
 
 
 def print_analyst_report(analysis):

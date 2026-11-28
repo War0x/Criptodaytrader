@@ -495,7 +495,7 @@ class TestVirtualOfficeServer(unittest.TestCase):
     def setUpClass(cls):
         """Start a test HTTP server on port 8779 in a background thread."""
         cls.port = 8779
-        cls.server = office_mod.HTTPServer(("127.0.0.1", cls.port), office_mod.BinanceOfficeHandler)
+        cls.server = office_mod.ThreadingHTTPServer(("127.0.0.1", cls.port), office_mod.BinanceOfficeHandler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         time.sleep(0.3)

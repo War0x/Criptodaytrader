@@ -144,15 +144,6 @@
       border-color: var(--gold);
       transform: translateY(-1px);
     }
-    .btn-refresh {
-      background: rgba(14, 203, 129, 0.15);
-      color: var(--green);
-      border: 1px solid rgba(14, 203, 129, 0.4);
-    }
-    .btn-refresh:hover {
-      background: rgba(14, 203, 129, 0.25);
-      transform: translateY(-1px);
-    }
     .btn-autonomous {
       background: rgba(14, 203, 129, 0.15);
       border: 1px solid var(--green);
@@ -1478,6 +1469,94 @@
       });
     }
 
+    let lastStatusData = null;
+
+    function formatAgentTelemetry(agent, data) {
+      if (!data) return agent.defaultOut;
+      try {
+        switch (agent.id) {
+          case "scanner": {
+            const hits = (data.watchlist && data.watchlist.hits) || [];
+            if (!hits.length) return "Escaneo activo en Binance 24h: sin candidatos sobre filtro de volumen.";
+            return "Watchlist en vivo (" + hits.length + " hits):\n" + hits.slice(0, 4).map(h =>
+              `${h.symbol}: $${h.price || h.last_price || "?"} | 24h: ${h.change_24h_pct ?? "?"}% | Score: ${h.score ?? "?"}/100 [${h.setup || "N/A"}]`
+            ).join("\n");
+          }
+          case "news": {
+            const n = data.news || {};
+            const s = n.sentiment_summary || {};
+            if (n.offline) return "Feeds RSS sin conexión (offline=true). Sin artículos simulados.";
+            if (!n.total_articles) return agent.defaultOut;
+            return `Noticias analizadas: ${n.total_articles}\nSesgo: ${s.market_bias || "N/A"}\nBullish: ${s.bullish ?? 0} | Bearish: ${s.bearish ?? 0} | Neutral: ${s.neutral ?? 0}`;
+          }
+          case "whale": {
+            const w = data.whale || {};
+            if (w.offline) return "Binance Futures API inalcanzable (offline=true).";
+            const keys = Object.keys(w.metrics || {});
+            if (!keys.length) return agent.defaultOut;
+            return keys.slice(0, 4).map(k => {
+              const m = w.metrics[k];
+              return `${k}: Funding ${(m.annualized_rate_pct ?? 0)}% APR | L/S ${m.long_short_ratio ?? "?"} | ${m.sentiment || "NEUTRAL"}`;
+            }).join("\n");
+          }
+          case "analyst": {
+            const a = data.analyst || {};
+            if (!a || !a.symbol) return agent.defaultOut;
+            const ob = a.orderbook_metrics || {};
+            return `Símbolo: ${a.symbol} | Veredicto: ${a.execution_verdict || "N/A"}\nSpread: ${ob.spread_pct ?? "?"}% | Slippage est.: ${ob.estimated_slippage_pct ?? "?"}%\nEstructura: ${a.structure || "N/A"}`;
+          }
+          case "entry": {
+            const e = data.entry || {};
+            if (!e.symbol) return agent.defaultOut;
+            return `Par: ${e.symbol} (${e.interval || "5m"})\nEstado: ${String(e.status || "waiting").toUpperCase()}\nPrecio: $${e.price ?? 0} | Resistencia 5m: $${e.resistance_5m ?? 0}\nVol Ratio: ${e.volume_ratio ?? 0}x\nMotivo: ${e.reason || "N/A"}`;
+          }
+          case "exit": {
+            const p = data.plan || {};
+            if (!p.symbol) return agent.defaultOut;
+            return `Plan Bracket (${p.symbol}):\nEntrada: $${p.entry ?? "?"}\nStop: $${p.stop ?? "?"}\nTarget 1R: $${p.target_1r ?? p.target ?? "?"} | 2R: $${p.target_2r ?? "?"}\nRatio R:R: ${p.reward_risk ?? "?"}x | Estado: ${p.status || "N/A"}`;
+          }
+          case "timemachine": {
+            const tm = data.timemachine || {};
+            const r = tm.results || {};
+            if (!tm.symbol) return agent.defaultOut;
+            return `Monte Carlo (${tm.symbol}, ${tm.simulations || 0} rutas):\nWin Rate: ${r.win_rate_pct ?? "?"}% | EV: ${r.expected_value_r ?? "?"}R | PF: ${r.profit_factor ?? "?"}\nP(Target): ${((r.p_target || 0) * 100).toFixed(1)}% | P(Stop): ${((r.p_stop || 0) * 100).toFixed(1)}%\n${r.verdict || ""}`;
+          }
+          case "budget": {
+            const o = data.orders || {};
+            const list = o.orders || [];
+            if (!list.length) return o.refusal ? `Sizing detenido: ${o.refusal}` : agent.defaultOut;
+            const ord = list[0];
+            return `Orden dimensionada (${ord.symbol}):\nLado: ${ord.side} | Qty: ${ord.qty}\nNocional: $${ord.notional} USDT\nRiesgo máx.: $${ord.max_loss_usd ?? "?"} USDT\nEfectivo disponible: $${data.cash ?? "?"} USDT`;
+          }
+          case "risk": {
+            const rk = data.risk || {};
+            if (!rk.overall && rk.pass_count === undefined) return agent.defaultOut;
+            const results = rk.results || [];
+            const reasons = results.flatMap(x => x.reasons || []);
+            return `Dictamen Riesgo: ${rk.overall || "N/A"}\nPass: ${rk.pass_count ?? 0} | Block: ${rk.block_count ?? 0}\n${reasons.length ? "Bloqueos: " + reasons.join("; ") : "10 reglas de compliance aprobadas."}`;
+          }
+          case "broker": {
+            const pos = data.positions || [];
+            const hist = data.history || [];
+            const last = hist.length ? hist[hist.length - 1] : null;
+            return `Modo: ${data.mode || "PAPER"}\nPosiciones abiertas: ${pos.length}\nÚltima operación: ${last ? `${last.side} ${last.qty} ${last.symbol} @ $${last.price}` : "Ninguna"}`;
+          }
+          case "alerts": {
+            const pos = data.positions || [];
+            if (!pos.length) return `Sin posiciones abiertas.\nMotor vigilando mercado (${data.active_pair || "BTCUSDT"}).`;
+            return pos.map(p => `${p.symbol}: Qty ${p.qty} | Entrada $${p.entry_price} | Actual $${p.current_price ?? "?"} | PnL ${p.pnl ?? 0} (${p.pnl_pct ?? 0}%)`).join("\n");
+          }
+          case "reporter": {
+            return `Capital base: $${Number(data.portfolio_value ?? data.cash ?? 0).toFixed(2)} ${data.currency || "USDT"}\nEfectivo libre: $${Number(data.cash ?? 0).toFixed(2)}\nTotal operaciones registradas: ${data.total_trades ?? 0}`;
+          }
+          default:
+            return agent.defaultOut;
+        }
+      } catch (err) {
+        return agent.defaultOut;
+      }
+    }
+
     // TELEMETRY DRAWER FUNCTIONS
     function openDrawer(agent) {
       currentAgent = agent;
@@ -1485,7 +1564,7 @@
       document.getElementById("drawer-name").innerText = `${agent.name} (${agent.tag})`;
       document.getElementById("drawer-tag").innerText = agent.tag;
       document.getElementById("drawer-desc").innerText = agent.desc;
-      document.getElementById("drawer-output").innerText = agent.defaultOut;
+      document.getElementById("drawer-output").innerText = formatAgentTelemetry(agent, lastStatusData);
       document.getElementById("profile-drawer").classList.add("open");
     }
 
@@ -1594,6 +1673,10 @@
       fetch("/api/status")
         .then(r => r.json())
         .then(data => {
+          lastStatusData = data;
+          if (currentAgent && document.getElementById("profile-drawer").classList.contains("open")) {
+            document.getElementById("drawer-output").innerText = formatAgentTelemetry(currentAgent, lastStatusData);
+          }
           // 1. Manejo de Conexión de Red / Binance
           const isConnected = data.connected === true;
           const banner = document.getElementById("network-alert-banner");

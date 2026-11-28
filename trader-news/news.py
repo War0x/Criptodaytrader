@@ -20,11 +20,14 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 WATCHLIST_FILE = os.path.join(TRADER_DIR, "watchlist.json")
 NEWS_STATE_FILE = os.path.join(TRADER_DIR, "news.json")
@@ -83,54 +86,6 @@ ADVERSE_PATTERNS = {
         "depegged", "trading halted"
     ]
 }
-
-FALLBACK_NEWS = [
-    {
-        "title": "Bitcoin Whales Accumulate Near Key Support as Exchange Outflows Surge",
-        "source": "CryptoWire",
-        "link": "https://cointelegraph.com/news/bitcoin-accumulation-exchange-outflows",
-        "published": "2026-11-13T19:45:00Z",
-        "symbols": ["BTC"],
-        "sentiment": "BULLISH",
-        "score": 3,
-        "adverse_flags": [],
-        "summary": "Large wallet addresses added over 15,000 BTC in the past 24 hours while exchange reserves dropped."
-    },
-    {
-        "title": "Solana Ecosystem Volume Crosses Record Daily High Driven by DEX Activity",
-        "source": "DecentralDigest",
-        "link": "https://cointelegraph.com/news/solana-dex-volume-record-high",
-        "published": "2026-11-13T18:30:00Z",
-        "symbols": ["SOL"],
-        "sentiment": "BULLISH",
-        "score": 2,
-        "adverse_flags": [],
-        "summary": "Network throughput and decentral exchange volume expand significantly over previous session."
-    },
-    {
-        "title": "SEC Evaluates New Spot Crypto ETF Applications as Regulatory Clarifications Advance",
-        "source": "MarketCatalyst",
-        "link": "https://www.coindesk.com/policy/crypto-regulatory-progress-etfs",
-        "published": "2026-11-13T17:15:00Z",
-        "symbols": ["BTC", "ETH", "SOL"],
-        "sentiment": "BULLISH",
-        "score": 2,
-        "adverse_flags": [],
-        "summary": "Regulators review updated custody frameworks with market participants."
-    },
-    {
-        "title": "Dogecoin and Meme Tokens Experience Volatility Amid Range Resistance Test",
-        "source": "ChainPulse",
-        "link": "https://cointelegraph.com/news/doge-range-volatility-check",
-        "published": "2026-11-13T16:00:00Z",
-        "symbols": ["DOGE"],
-        "sentiment": "NEUTRAL",
-        "score": 0,
-        "adverse_flags": [],
-        "summary": "Derivatives open interest spikes as price tests key local resistance."
-    }
-]
-
 
 def clean_symbol(symbol):
     """Normalize input symbol to uppercase token base (e.g. BTCUSDT -> BTC)."""
@@ -280,32 +235,34 @@ def parse_feed_xml(xml_bytes, source_name="RSS"):
 
 
 def fetch_live_news(target_symbols=None, max_items=25, offline_file=None):
-    """Fetches news from live RSS feeds or offline fallback."""
-    if offline_file and os.path.exists(offline_file):
+    """Fetches news from live RSS feeds via Keep-Alive or explicit --offline XML fixture."""
+    if offline_file:
+        if not os.path.exists(offline_file):
+            print(f"[news] Offline fixture missing: {offline_file}", file=sys.stderr)
+            return []
         try:
             with open(offline_file, "rb") as f:
                 content = f.read()
             parsed = parse_feed_xml(content, "OfflineFile")
-            if parsed:
-                return parsed[:max_items]
+            return parsed[:max_items] if parsed else []
         except Exception as e:
             print(f"[news] Offline load error: {e}", file=sys.stderr)
+            return []
 
     all_articles = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    client = get_http_client()
 
     for feed in RSS_FEEDS:
         try:
-            req = urllib.request.Request(feed["url"], headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as res:
-                xml_data = res.read()
-                parsed = parse_feed_xml(xml_data, feed["name"])
-                all_articles.extend(parsed)
+            xml_data = client.get_bytes(feed["url"], headers=headers, timeout=5.0)
+            parsed = parse_feed_xml(xml_data, feed["name"])
+            all_articles.extend(parsed)
         except Exception as e:
             print(f"[news] Feed fetch notice for {feed['name']} ({e})", file=sys.stderr)
 
     if not all_articles:
-        all_articles = FALLBACK_NEWS
+        return []
 
     all_articles.sort(key=lambda x: x.get("published", ""), reverse=True)
 
@@ -430,8 +387,6 @@ def audit_all_watched_candidates(symbols=None, articles=None):
 
 def save_news_state(articles, filepath=NEWS_STATE_FILE):
     """Save latest news feed, sentiment summary, and candidate audits to trader/news.json."""
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    
     bull_count = sum(1 for a in articles if a.get("sentiment") == "BULLISH")
     bear_count = sum(1 for a in articles if a.get("sentiment") == "BEARISH")
     neutral_count = sum(1 for a in articles if a.get("sentiment") == "NEUTRAL")
@@ -449,20 +404,18 @@ def save_news_state(articles, filepath=NEWS_STATE_FILE):
     payload = {
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "total_articles": len(articles),
+        "offline": len(articles) == 0,
         "sentiment_summary": {
             "bullish": bull_count,
             "bearish": bear_count,
             "neutral": neutral_count,
-            "market_bias": market_bias
+            "market_bias": market_bias if articles else "OFFLINE_NO_FEEDS"
         },
         "candidate_audits": candidate_audits,
         "articles": articles
     }
 
-    temp_path = filepath + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(temp_path, filepath)
+    write_json_atomic(filepath, payload)
     return payload
 
 

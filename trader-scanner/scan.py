@@ -16,10 +16,13 @@ import math
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import get_http_client, load_json_safe, write_json_atomic
+
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 PAIRS_FILE = os.path.join(TRADER_DIR, "pairs.txt")
 WATCHLIST_FILE = os.path.join(TRADER_DIR, "watchlist.json")
@@ -28,18 +31,6 @@ BINANCE_TICKER_24HR = "https://api.binance.com/api/v3/ticker/24hr"
 DEFAULT_PAIRS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT",
     "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "NEARUSDT", "SUIUSDT"
-]
-
-FALLBACK_MOCK_TICKERS = [
-    {"symbol": "SOLUSDT", "lastPrice": "218.45", "priceChangePercent": "6.85", "highPrice": "221.00", "lowPrice": "198.50", "quoteVolume": "850000000.0"},
-    {"symbol": "SUIUSDT", "lastPrice": "3.35", "priceChangePercent": "7.20", "highPrice": "3.40", "lowPrice": "3.05", "quoteVolume": "320000000.0"},
-    {"symbol": "DOGEUSDT", "lastPrice": "0.395", "priceChangePercent": "5.40", "highPrice": "0.405", "lowPrice": "0.362", "quoteVolume": "510000000.0"},
-    {"symbol": "BTCUSDT", "lastPrice": "96500.00", "priceChangePercent": "2.10", "highPrice": "97200.00", "lowPrice": "93800.00", "quoteVolume": "2400000000.0"},
-    {"symbol": "AVAXUSDT", "lastPrice": "37.20", "priceChangePercent": "4.50", "highPrice": "38.00", "lowPrice": "34.80", "quoteVolume": "210000000.0"},
-    {"symbol": "ETHUSDT", "lastPrice": "3195.00", "priceChangePercent": "1.80", "highPrice": "3240.00", "lowPrice": "3110.00", "quoteVolume": "1100000000.0"},
-    {"symbol": "NEARUSDT", "lastPrice": "6.55", "priceChangePercent": "3.20", "highPrice": "6.80", "lowPrice": "6.20", "quoteVolume": "140000000.0"},
-    {"symbol": "BNBUSDT", "lastPrice": "648.00", "priceChangePercent": "1.25", "highPrice": "655.00", "lowPrice": "636.00", "quoteVolume": "340000000.0"},
-    {"symbol": "LINKUSDT", "lastPrice": "14.95", "priceChangePercent": "1.10", "highPrice": "15.30", "lowPrice": "14.40", "quoteVolume": "130000000.0"}
 ]
 
 
@@ -62,46 +53,38 @@ def load_pairs(pairs_path=PAIRS_FILE):
     return DEFAULT_PAIRS
 
 
+def _filter_tickers(raw, symbols=None, top_n=None):
+    if not isinstance(raw, list):
+        raw = [raw]
+    if top_n and top_n > 0:
+        usdt_pairs = [
+            item for item in raw
+            if item.get("symbol", "").endswith("USDT")
+            and not any(x in item.get("symbol", "") for x in ["UPUSDT", "DOWNUSDT", "BEAR", "BULL"])
+        ]
+        usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
+        return usdt_pairs[:top_n]
+    if symbols:
+        target_set = {s.upper() for s in symbols}
+        return [item for item in raw if item.get("symbol") in target_set]
+    return raw
+
+
 def fetch_24hr_tickers(symbols=None, top_n=None, offline_file=None):
-    """Fetch 24hr ticker data from Binance public API or offline source."""
-    if offline_file and os.path.exists(offline_file):
-        try:
-            with open(offline_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else [data]
-        except Exception as e:
-            print(f"[scanner] Offline load error: {e}", file=sys.stderr)
+    """Fetch 24hr ticker data from Binance public API or explicit --offline source (no silent mock fallback)."""
+    if offline_file:
+        data = load_json_safe(offline_file)
+        if data is None:
+            print(f"[scanner] Offline fixture missing or invalid: {offline_file}", file=sys.stderr)
+            return []
+        return _filter_tickers(data, symbols=symbols, top_n=top_n)
 
-    try:
-        req = urllib.request.Request(
-            BINANCE_TICKER_24HR,
-            headers={"User-Agent": "BinanceCryptoSwarm/1.0"}
-        )
-        with urllib.request.urlopen(req, timeout=8) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            if not isinstance(raw, list):
-                raw = [raw]
-            
-            # If top_n is requested, filter top USDT pairs by quote volume
-            if top_n and top_n > 0:
-                usdt_pairs = [
-                    item for item in raw
-                    if item.get("symbol", "").endswith("USDT")
-                    and not any(x in item.get("symbol", "") for x in ["UPUSDT", "DOWNUSDT", "BEAR", "BULL"])
-                ]
-                usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume", 0)), reverse=True)
-                return usdt_pairs[:top_n]
-
-            # If specific symbols provided
-            if symbols:
-                target_set = {s.upper() for s in symbols}
-                filtered = [item for item in raw if item.get("symbol") in target_set]
-                return filtered
-
-            return raw
-    except Exception as e:
-        print(f"[scanner] Network notice: Binance 24hr API fetch failed ({e}), using resilient cache/mock.", file=sys.stderr)
-        return FALLBACK_MOCK_TICKERS
+    raw = get_http_client().get_json(
+        BINANCE_TICKER_24HR,
+        headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+        timeout=8.0,
+    )
+    return _filter_tickers(raw, symbols=symbols, top_n=top_n)
 
 
 def analyze_candidate(item):
@@ -204,16 +187,22 @@ def analyze_candidate(item):
 
 
 def scan_market(symbols=None, top_n=None, min_volume=5_000_000.0, offline_file=None):
-    """Run full market scan and return ranked breakout candidates."""
+    """Run full market scan and return ranked breakout candidates without hidden fake data."""
     target_symbols = symbols
     if not target_symbols and not top_n:
         target_symbols = load_pairs()
 
-    raw_tickers = fetch_24hr_tickers(
-        symbols=target_symbols,
-        top_n=top_n,
-        offline_file=offline_file
-    )
+    offline_error = None
+    try:
+        raw_tickers = fetch_24hr_tickers(
+            symbols=target_symbols,
+            top_n=top_n,
+            offline_file=offline_file
+        )
+    except Exception as e:
+        raw_tickers = []
+        offline_error = f"Binance 24hr API unreachable: {e}"
+        print(f"[scanner] ERROR: {offline_error}", file=sys.stderr)
 
     candidates = []
     scanned_count = len(raw_tickers)
@@ -235,19 +224,18 @@ def scan_market(symbols=None, top_n=None, min_volume=5_000_000.0, offline_file=N
         "universe": len(target_symbols) if target_symbols else (top_n or scanned_count),
         "scanned": scanned_count,
         "min_volume_usdt": min_volume,
+        "offline": bool(offline_error) or (bool(offline_file) and scanned_count == 0),
         "hits": candidates
     }
+    if offline_error:
+        result["error"] = offline_error
 
     return result
 
 
 def save_watchlist(data, filepath=WATCHLIST_FILE):
     """Atomically save scanner results to trader/watchlist.json."""
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    temp_path = filepath + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(temp_path, filepath)
+    write_json_atomic(filepath, data)
 
 
 def print_table(results):

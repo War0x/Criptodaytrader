@@ -18,31 +18,20 @@ import json
 import os
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from trader.common import HTTPRequestError, get_http_client, load_json_safe, write_json_atomic
 
 BINANCE_PROD_URL = "https://api.binance.com"
 BINANCE_TESTNET_URL = "https://testnet.binance.vision"
 
-
-def load_json(path, default=None):
-    if not path or not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
-
-
-def write_json(path, data):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+load_json = load_json_safe
+write_json = write_json_atomic
 
 
 def get_binance_market_price(symbol, timeout=4.0):
@@ -50,12 +39,13 @@ def get_binance_market_price(symbol, timeout=4.0):
     sym = symbol.strip().upper()
     url = f"{BINANCE_PROD_URL}/api/v3/ticker/price?symbol={sym}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "BinanceCryptoBroker/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return float(data.get("price"))
-    except Exception as e:
-        # Fallback or offline
+        data = get_http_client().get_json(
+            url,
+            headers={"User-Agent": "BinanceCryptoBroker/1.0"},
+            timeout=timeout,
+        )
+        return float(data.get("price"))
+    except Exception:
         return None
 
 
@@ -75,19 +65,20 @@ def get_binance_account_info(api_key, api_secret, testnet=False, timeout=10.0):
     query_str, signature = sign_binance_request(params, api_secret)
     full_url = f"{endpoint}?{query_str}&signature={signature}"
 
-    req = urllib.request.Request(
-        full_url,
-        headers={"X-MBX-APIKEY": api_key, "User-Agent": "BinanceCryptoBroker/1.0"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        try:
-            err = json.loads(e.read().decode("utf-8"))
-            raise RuntimeError(f"Binance Account API Error {e.code}: {err.get('msg', 'Unknown')} (code: {err.get('code')})") from e
-        except Exception:
-            raise RuntimeError(f"Binance HTTP {e.code}: {e.reason}") from e
+        return get_http_client().get_json(
+            full_url,
+            headers={"X-MBX-APIKEY": api_key, "User-Agent": "BinanceCryptoBroker/1.0"},
+            timeout=timeout,
+        )
+    except HTTPRequestError as e:
+        if e.status:
+            try:
+                err = json.loads(e.body.decode("utf-8"))
+                raise RuntimeError(f"Binance Account API Error {e.status}: {err.get('msg', 'Unknown')} (code: {err.get('code')})") from e
+            except Exception:
+                raise RuntimeError(f"Binance HTTP {e.status}: {e.reason}") from e
+        raise
 
 
 def execute_binance_live_order(symbol, side, qty, order_type, price=None, api_key="", api_secret="", testnet=False):
@@ -114,25 +105,25 @@ def execute_binance_live_order(symbol, side, qty, order_type, price=None, api_ke
     query_str, signature = sign_binance_request(params, api_secret)
     full_url = f"{endpoint}?{query_str}&signature={signature}"
 
-    req = urllib.request.Request(
-        full_url,
-        data=b"",
-        headers={
-            "X-MBX-APIKEY": api_key,
-            "User-Agent": "BinanceCryptoBroker/1.0",
-        },
-        method="POST",
-    )
-
     try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        try:
-            err_payload = json.loads(e.read().decode("utf-8"))
-            raise RuntimeError(f"Binance Order API Error {e.code}: {err_payload.get('msg', 'Unknown')} (code: {err_payload.get('code')})") from e
-        except Exception:
-            raise RuntimeError(f"Binance HTTP {e.code}: {e.reason}") from e
+        return get_http_client().post_json(
+            full_url,
+            body=b"",
+            headers={
+                "X-MBX-APIKEY": api_key,
+                "User-Agent": "BinanceCryptoBroker/1.0",
+            },
+            timeout=10.0,
+            method="POST",
+        )
+    except HTTPRequestError as e:
+        if e.status:
+            try:
+                err_payload = json.loads(e.body.decode("utf-8"))
+                raise RuntimeError(f"Binance Order API Error {e.status}: {err_payload.get('msg', 'Unknown')} (code: {err_payload.get('code')})") from e
+            except Exception:
+                raise RuntimeError(f"Binance HTTP {e.status}: {e.reason}") from e
+        raise
 
 
 def execute_paper_order(order, portfolio, live_price=None):

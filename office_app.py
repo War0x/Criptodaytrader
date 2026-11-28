@@ -21,26 +21,18 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 import webbrowser
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 PORT = 8766
 SESSION_CSRF_TOKEN = secrets.token_hex(24)
 
+from trader.common import get_http_client, load_json_safe
 from trader.db import TradingDB
 
-
-def read_json_safe(path):
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
+read_json_safe = load_json_safe
 
 
 def evaluate_entry_triggered(entry):
@@ -61,41 +53,40 @@ def load_runtime_config():
 
 
 def check_binance_connectivity():
-    """Valida la conectividad real con la API pública de Binance."""
+    """Valida la conectividad real con la API pública de Binance usando Keep-Alive."""
     try:
-        req = urllib.request.Request(
+        status, _, _, _ = get_http_client().request(
             "https://api.binance.com/api/v3/ping",
-            headers={"User-Agent": "BinanceCryptoSwarm/1.0"}
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=3.0,
         )
-        with urllib.request.urlopen(req, timeout=3) as res:
-            return res.status == 200
+        return status == 200
     except Exception:
         return False
 
 
 def fetch_binance_tickers():
-    """Obtiene cotizaciones y cambio 24h en tiempo real desde Binance."""
-    target_symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "DOGEUSDT", "NEARUSDT", "SUIUSDT", "LINKUSDT"]
+    """Obtiene cotizaciones y cambio 24h en tiempo real desde Binance usando Keep-Alive."""
+    target_symbols = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "DOGEUSDT", "NEARUSDT", "SUIUSDT", "LINKUSDT"}
     try:
-        req = urllib.request.Request(
+        raw = get_http_client().get_json(
             "https://api.binance.com/api/v3/ticker/24hr",
-            headers={"User-Agent": "BinanceCryptoSwarm/1.0"}
+            headers={"User-Agent": "BinanceCryptoSwarm/1.0"},
+            timeout=4.0,
         )
-        with urllib.request.urlopen(req, timeout=4) as res:
-            raw = json.loads(res.read().decode("utf-8"))
-            filtered = []
-            for item in raw:
-                sym = item.get("symbol")
-                if sym in target_symbols:
-                    filtered.append({
-                        "symbol": sym,
-                        "price": float(item.get("lastPrice", 0.0)),
-                        "change_pct": round(float(item.get("priceChangePercent", 0.0)), 2),
-                        "high": float(item.get("highPrice", 0.0)),
-                        "low": float(item.get("lowPrice", 0.0)),
-                        "volume": float(item.get("quoteVolume", 0.0))
-                    })
-            return filtered
+        filtered = []
+        for item in raw:
+            sym = item.get("symbol")
+            if sym in target_symbols:
+                filtered.append({
+                    "symbol": sym,
+                    "price": float(item.get("lastPrice", 0.0)),
+                    "change_pct": round(float(item.get("priceChangePercent", 0.0)), 2),
+                    "high": float(item.get("highPrice", 0.0)),
+                    "low": float(item.get("lowPrice", 0.0)),
+                    "volume": float(item.get("quoteVolume", 0.0))
+                })
+        return filtered
     except Exception:
         return []
 
@@ -435,6 +426,15 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             cfg = load_runtime_config()
             safe_cfg = {k: v for k, v in cfg.items() if "secret" not in k.lower() and "key" not in k.lower()}
             history = read_json_safe(os.path.join(TRADER_DIR, "trade_history.json")) or []
+            plan = read_json_safe(os.path.join(TRADER_DIR, "plan.json")) or {}
+            entry_doc = read_json_safe(os.path.join(TRADER_DIR, "entry.json")) or {}
+            orders_doc = read_json_safe(os.path.join(TRADER_DIR, "orders.json")) or {}
+            risk_doc = read_json_safe(os.path.join(TRADER_DIR, "risk.json")) or {}
+            news_doc = read_json_safe(os.path.join(TRADER_DIR, "news.json")) or {}
+            whale_doc = read_json_safe(os.path.join(TRADER_DIR, "whale.json")) or {}
+            tm_doc = read_json_safe(os.path.join(TRADER_DIR, "timemachine.json")) or {}
+            analyst_doc = read_json_safe(os.path.join(TRADER_DIR, "market_analysis.json")) or {}
+            alerts_doc = read_json_safe(os.path.join(TRADER_DIR, "alerts.json")) or {}
 
             active_pair = "BTCUSDT"
             active_price = 0.0
@@ -482,6 +482,29 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
                 "portfolio": {"cash": cash, "positions": positions},
                 "positions": positions,
                 "watchlist": {"hits": watchlist},
+                "plan": plan,
+                "entry": entry_doc,
+                "orders": orders_doc,
+                "risk": risk_doc,
+                "news": {
+                    "updated_at": news_doc.get("updated_at"),
+                    "total_articles": news_doc.get("total_articles", 0),
+                    "offline": news_doc.get("offline", False),
+                    "sentiment_summary": news_doc.get("sentiment_summary", {}),
+                },
+                "whale": {
+                    "updated_at": whale_doc.get("updated_at"),
+                    "tracked_symbols": whale_doc.get("tracked_symbols", 0),
+                    "offline": whale_doc.get("offline", False),
+                    "metrics": whale_doc.get("metrics", {}),
+                },
+                "analyst": analyst_doc.get("analysis", analyst_doc),
+                "timemachine": {
+                    "symbol": tm_doc.get("symbol"),
+                    "simulations": tm_doc.get("simulations"),
+                    "results": tm_doc.get("results", {}),
+                },
+                "alerts": alerts_doc,
                 "history": history,
                 "tickers": tickers,
                 "logs": engine.get_logs(),
@@ -576,7 +599,7 @@ FALLBACK_HTML = """<!DOCTYPE html>
 
 def start_server():
     server_address = ("127.0.0.1", PORT)
-    httpd = HTTPServer(server_address, BinanceOfficeHandler)
+    httpd = ThreadingHTTPServer(server_address, BinanceOfficeHandler)
     print(f"[OK] Servidor Binance Crypto Virtual Office corriendo en: http://127.0.0.1:{PORT}")
     httpd.serve_forever()
 
