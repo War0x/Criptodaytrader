@@ -17,7 +17,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from trader.common import load_json_safe, write_json_atomic
+from trader.common import load_json_safe, save_workbook_atomic, write_json_atomic
 
 TRADER_DIR = os.path.join(BASE_DIR, "trader")
 DEFAULT_EXCEL_PATH = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Crypto.xlsx")
@@ -30,15 +30,30 @@ load_json = load_json_safe
 save_json = write_json_atomic
 
 
+def _safe_float(value, default=0.0):
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_str(value, default=""):
+    if value is None:
+        return default
+    return str(value)
+
+
 def is_closed_trade(trade):
     """Determina si un registro de operación representa una posición cerrada."""
     if not isinstance(trade, dict):
         return False
-    if "pnl" in trade or "realized_pnl" in trade:
+    if trade.get("pnl") is not None or trade.get("realized_pnl") is not None:
         return True
-    if str(trade.get("trade_id", "")).upper().startswith("FLATTEN"):
+    if _safe_str(trade.get("trade_id")).upper().startswith("FLATTEN"):
         return True
-    if trade.get("side", "").upper() == "SELL":
+    if _safe_str(trade.get("side")).upper() == "SELL":
         return True
     return False
 
@@ -96,10 +111,10 @@ def calculate_metrics(history, portfolio, config, prices=None):
         if not isinstance(p, dict):
             continue
         pos = dict(p)
-        sym = pos.get("symbol", "")
-        qty = float(pos.get("qty", 0.0))
-        entry_px = float(pos.get("entry_price", 0.0))
-        curr_px = float(pos.get("current_price", prices_map.get(sym, entry_px)))
+        sym = _safe_str(pos.get("symbol"))
+        qty = _safe_float(pos.get("qty"), 0.0)
+        entry_px = _safe_float(pos.get("entry_price"), 0.0)
+        curr_px = _safe_float(pos.get("current_price"), _safe_float(prices_map.get(sym), entry_px))
         pos["current_price"] = curr_px
         unrealized = round((curr_px - entry_px) * qty, 4)
         pos["unrealized_pnl"] = unrealized
@@ -449,13 +464,13 @@ def generate_excel_workbook(metrics, history, output_path=DEFAULT_EXCEL_PATH):
         if metrics["positions"]:
             for pos in metrics["positions"]:
                 row += 1
-                sym = pos.get("symbol", "")
-                qty = float(pos.get("qty", 0.0))
-                entry_px = float(pos.get("entry_price", 0.0))
-                curr_px = float(pos.get("current_price", entry_px))
-                stop_px = float(pos.get("stop_price", 0.0))
-                target_px = float(pos.get("target_price", 0.0))
-                unrealized = float(pos.get("unrealized_pnl", (curr_px - entry_px) * qty))
+                sym = _safe_str(pos.get("symbol"))
+                qty = _safe_float(pos.get("qty"), 0.0)
+                entry_px = _safe_float(pos.get("entry_price"), 0.0)
+                curr_px = _safe_float(pos.get("current_price"), entry_px)
+                stop_px = _safe_float(pos.get("stop_price"), 0.0)
+                target_px = _safe_float(pos.get("target_price"), 0.0)
+                unrealized = _safe_float(pos.get("unrealized_pnl"), (curr_px - entry_px) * qty)
 
                 format_cell(ws1, row, 1, value=sym, font=bold_font, border=thin_border)
                 format_cell(ws1, row, 2, value=qty, font=regular_font, border=thin_border, number_format="#,##0.0000")
@@ -518,20 +533,20 @@ def generate_excel_workbook(metrics, history, output_path=DEFAULT_EXCEL_PATH):
         buy_entry_map = {}
         for t in history:
             if isinstance(t, dict):
-                s = t.get("symbol")
-                if t.get("side", "").upper() == "BUY" and s:
-                    buy_entry_map[s] = float(t.get("price", 0.0))
+                s = _safe_str(t.get("symbol"))
+                if _safe_str(t.get("side")).upper() == "BUY" and s:
+                    buy_entry_map[s] = _safe_float(t.get("price"), 0.0)
 
         if history:
             for t in history:
                 if not isinstance(t, dict):
                     continue
                 row += 1
-                side = t.get("side", "").upper()
-                sym = t.get("symbol", "")
-                qty = float(t.get("qty", 0.0))
-                px = float(t.get("price", 0.0))
-                notional = float(t.get("notional", round(qty * px, 2)))
+                side = _safe_str(t.get("side")).upper()
+                sym = _safe_str(t.get("symbol"))
+                qty = _safe_float(t.get("qty"), 0.0)
+                px = _safe_float(t.get("price"), 0.0)
+                notional = _safe_float(t.get("notional"), round(qty * px, 2))
                 is_closed = is_closed_trade(t)
                 pnl = get_trade_pnl(t) if is_closed else None
                 pnl_pct = get_trade_pnl_pct(t) if is_closed else None
@@ -542,20 +557,20 @@ def generate_excel_workbook(metrics, history, output_path=DEFAULT_EXCEL_PATH):
                     exit_px = None
                 else:
                     exit_px = px
-                    if "entry_price" in t:
-                        entry_px = float(t["entry_price"])
+                    if t.get("entry_price") is not None:
+                        entry_px = _safe_float(t["entry_price"], exit_px)
                     elif sym in buy_entry_map:
                         entry_px = buy_entry_map[sym]
-                    elif qty > 0 and pnl != 0:
+                    elif qty > 0 and pnl not in (None, 0):
                         entry_px = exit_px - (pnl / qty)
                     else:
                         entry_px = exit_px
 
-                format_cell(ws2, row, 1, value=str(t.get("trade_id", "")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
-                format_cell(ws2, row, 2, value=str(t.get("timestamp", "")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
+                format_cell(ws2, row, 1, value=_safe_str(t.get("trade_id")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
+                format_cell(ws2, row, 2, value=_safe_str(t.get("timestamp")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
                 format_cell(ws2, row, 3, value=sym, font=bold_font, border=thin_border)
                 format_cell(ws2, row, 4, value=side, font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
-                format_cell(ws2, row, 5, value=str(t.get("mode", "PAPER")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
+                format_cell(ws2, row, 5, value=_safe_str(t.get("mode"), "PAPER") or "PAPER", font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
                 format_cell(ws2, row, 6, value=qty, font=regular_font, border=thin_border, number_format="#,##0.0000")
                 format_cell(ws2, row, 7, value=entry_px, font=regular_font, border=thin_border, number_format="$#,##0.0000")
                 
@@ -576,13 +591,13 @@ def generate_excel_workbook(metrics, history, output_path=DEFAULT_EXCEL_PATH):
                         pnl_fnt = loss_font
                         pnl_fll = loss_fill
                     format_cell(ws2, row, 10, value=pnl, font=pnl_fnt, fill=pnl_fll, border=thin_border, number_format="$#,##0.00")
-                    format_cell(ws2, row, 11, value=f"{pnl_pct:+.2f}%", font=pnl_fnt, fill=pnl_fll, alignment=Alignment(horizontal="center"), border=thin_border)
+                    format_cell(ws2, row, 11, value=f"{_safe_float(pnl_pct, 0.0):+.2f}%", font=pnl_fnt, fill=pnl_fll, alignment=Alignment(horizontal="center"), border=thin_border)
                 else:
                     format_cell(ws2, row, 10, value="-", font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
                     format_cell(ws2, row, 11, value="-", font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
 
-                format_cell(ws2, row, 12, value=str(t.get("status", "FILLED")), font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
-                format_cell(ws2, row, 13, value=str(t.get("why", "")), font=regular_font, border=thin_border)
+                format_cell(ws2, row, 12, value=_safe_str(t.get("status"), "FILLED") or "FILLED", font=regular_font, alignment=Alignment(horizontal="center"), border=thin_border)
+                format_cell(ws2, row, 13, value=_safe_str(t.get("why")), font=regular_font, border=thin_border)
 
         # =========================================================================
         # PESTAÑA 3: Métricas y Rendimiento (Performance Analytics)
@@ -651,9 +666,8 @@ def generate_excel_workbook(metrics, history, output_path=DEFAULT_EXCEL_PATH):
                             max_len = max(max_len, len(line))
                 sheet.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 48)
 
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        wb.save(output_path)
-        return True, output_path
+        written_path = save_workbook_atomic(wb, output_path)
+        return True, written_path
     except Exception as e:
         return False, str(e)
 
@@ -678,6 +692,7 @@ def generate_executive_report(
     excel_ok, excel_result = generate_excel_workbook(metrics, history, output_path=excel_path)
     metrics["excel_generated"] = excel_ok
     metrics["excel_path"] = excel_result if excel_ok else None
+    metrics["excel_error"] = None if excel_ok else str(excel_result)
 
     if not quiet:
         print("=" * 65)

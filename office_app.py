@@ -12,6 +12,7 @@ Phase 1 Hardening & Contract Unification:
 
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import secrets
@@ -121,10 +122,32 @@ def run_agent_script(agent_id, custom_args=None):
 
         try:
             res = subprocess.run(cmd, cwd=BASE_DIR, capture_output=True, text=True, timeout=15)
-            return res.returncode == 0, res.stdout
+            out_text = res.stdout.strip() if res.stdout else ""
+            err_text = res.stderr.strip() if res.stderr else ""
+            return res.returncode == 0, out_text or err_text
         except Exception as e:
             return False, str(e)
     return False, f"Script para {agent_id} no encontrado."
+
+
+def _generate_crypto_excel(output_path=None):
+    """Genera o actualiza el libro Excel ejecutivo de Criptodaytrader."""
+    report_path = os.path.join(BASE_DIR, "trader-reporter", "report.py")
+    spec = importlib.util.spec_from_file_location("cripto_reporter", report_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = output_path or os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Crypto.xlsx")
+    metrics = mod.generate_executive_report(
+        config_path=os.path.join(TRADER_DIR, "config.json"),
+        portfolio_path=os.path.join(TRADER_DIR, "portfolio.json"),
+        history_path=os.path.join(TRADER_DIR, "trade_history.json"),
+        excel_path=target,
+        prices_path=os.path.join(TRADER_DIR, "prices.json"),
+        quiet=True,
+    )
+    ok_xls = bool(metrics.get("excel_generated"))
+    detail = metrics.get("excel_path") if ok_xls else (metrics.get("excel_error") or target)
+    return ok_xls, detail
 
 
 class AutonomousTradingEngine:
@@ -260,9 +283,12 @@ class AutonomousTradingEngine:
                     entry_p = pos.get("entry_price", 0)
                     self.log("@alerts", f"Monitoreando posición abierta en {sym} ({qty} @ ${entry_p}). Verificando SL/TP...", "info")
 
+                prev_positions = len(positions)
                 run_agent_script("alerts", custom_args=["check", "--auto-flatten"])
                 self.sync_db_from_json()
                 positions = self.db.get_positions()
+                if len(positions) != prev_positions:
+                    run_agent_script("reporter", custom_args=["summary"])
 
             # 3. Límite de posiciones simultáneas
             cfg = load_runtime_config()
@@ -517,6 +543,21 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             tickers = fetch_binance_tickers()
             self.send_json({"ok": True, "tickers": tickers})
 
+        elif url_path == "/api/export-excel":
+            ok_xls, xls_result = _generate_crypto_excel()
+            if ok_xls and xls_result and os.path.exists(xls_result):
+                with open(xls_result, "rb") as fh:
+                    content = fh.read()
+                filename = os.path.basename(xls_result)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+            else:
+                self.send_json({"ok": False, "msg": f"Error al exportar Excel: {xls_result}"}, status=500)
+
         else:
             self.send_response(404)
             self.end_headers()
@@ -559,18 +600,29 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             self.send_json({"ok": True, "msg": f"Agente @{agent_id} ejecutado en segundo plano."})
 
         elif url_path == "/api/open-history":
-            history_file = os.path.join(TRADER_DIR, "trade_history.json")
-            excel_file = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Crypto.xlsx")
-            target = excel_file if os.path.exists(excel_file) else history_file
+            default_excel = os.path.join(TRADER_DIR, "Resumen_Ejecutivo_Crypto.xlsx")
+            ok_xls, xls_result = _generate_crypto_excel(default_excel)
+            if not ok_xls or not xls_result or not os.path.exists(xls_result):
+                self.send_json({"ok": False, "msg": f"Error al exportar a Excel: {xls_result}"})
+                return
 
-            if os.path.exists(target):
-                try:
-                    os.startfile(target)
-                    self.send_json({"ok": True, "msg": f"Archivo abierto: {os.path.basename(target)}"})
-                except Exception as e:
-                    self.send_json({"ok": False, "msg": f"Error al abrir archivo: {str(e)}"})
-            else:
-                self.send_json({"ok": False, "msg": "Archivo de historial aún no creado."})
+            filename = os.path.basename(xls_result)
+            locked_copy = os.path.abspath(xls_result) != os.path.abspath(default_excel)
+            try:
+                os.startfile(xls_result)
+                msg = (
+                    f"El archivo principal estaba abierto; se generó y abrió copia actualizada: {filename}"
+                    if locked_copy
+                    else f"Archivo Excel actualizado y abierto: {filename}"
+                )
+                self.send_json({"ok": True, "path": filename, "download_url": "/api/export-excel", "msg": msg})
+            except Exception as e:
+                self.send_json({
+                    "ok": False,
+                    "path": filename,
+                    "download_url": "/api/export-excel",
+                    "msg": f"Excel generado ({filename}), error al abrir aplicación local: {str(e)}",
+                })
 
         else:
             self.send_response(404)
@@ -597,9 +649,19 @@ FALLBACK_HTML = """<!DOCTYPE html>
 </html>"""
 
 
-def start_server():
+class _SingleInstanceHTTPServer(ThreadingHTTPServer):
+    """Evita doble bind silencioso en Windows cuando el puerto ya esta ocupado."""
+    allow_reuse_address = False
+
+
+def bind_server():
     server_address = ("127.0.0.1", PORT)
-    httpd = ThreadingHTTPServer(server_address, BinanceOfficeHandler)
+    return _SingleInstanceHTTPServer(server_address, BinanceOfficeHandler)
+
+
+def start_server(httpd=None):
+    if httpd is None:
+        httpd = bind_server()
     print(f"[OK] Servidor Binance Crypto Virtual Office corriendo en: http://127.0.0.1:{PORT}")
     httpd.serve_forever()
 
@@ -631,8 +693,15 @@ if __name__ == "__main__":
     print(f"   Puerto local: {PORT} | Interfaz Dark & Gold Binance Neon")
     print("=" * 65)
 
+    try:
+        httpd = bind_server()
+    except OSError:
+        print(f"[INFO] La Oficina Virtual ya está ejecutándose en: http://127.0.0.1:{PORT}")
+        launch_window()
+        sys.exit(0)
+
     engine.start()
-    server_thread = threading.Thread(target=start_server, daemon=True)
+    server_thread = threading.Thread(target=start_server, args=(httpd,), daemon=True)
     server_thread.start()
     launch_window()
     print("\nOficina Virtual en ejecución continua. Presiona Ctrl+C para salir.\n")

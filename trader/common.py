@@ -8,6 +8,7 @@ import os
 import ssl
 import tempfile
 import threading
+import time
 import urllib.parse
 from typing import Any, Deque, Dict, Optional, Tuple, Union
 
@@ -259,3 +260,35 @@ def get_http_client() -> PersistentHTTPClient:
             if _DEFAULT_CLIENT is None:
                 _DEFAULT_CLIENT = PersistentHTTPClient()
     return _DEFAULT_CLIENT
+
+
+def save_workbook_atomic(wb: Any, output_path: Union[str, os.PathLike]) -> str:
+    """Save an openpyxl workbook atomically, falling back to a timestamped copy if locked."""
+    target = os.path.abspath(os.fspath(output_path))
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".xlsx", dir=parent or None)
+    os.close(fd)
+    try:
+        wb.save(tmp_path)
+        try:
+            os.replace(tmp_path, target)
+            return target
+        except PermissionError:
+            stem, ext = os.path.splitext(os.path.basename(target))
+            stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+            alt_path = os.path.join(parent, f"{stem}_{stamp}{ext or '.xlsx'}")
+            suffix_idx = 1
+            while os.path.exists(alt_path):
+                alt_path = os.path.join(parent, f"{stem}_{stamp}_{suffix_idx}{ext or '.xlsx'}")
+                suffix_idx += 1
+            os.replace(tmp_path, alt_path)
+            return alt_path
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise

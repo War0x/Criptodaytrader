@@ -1055,7 +1055,7 @@
         <button class="btn btn-autonomous" id="btn-autonomous" onclick="toggleAutonomous()" title="Alternar el piloto automático autónomo">
           <span class="btn-auto-dot" id="btn-auto-dot"></span> <span id="btn-auto-text">⚡ PILOTO: ACTIVO</span>
         </button>
-        <button class="btn btn-action" onclick="openHistory()">📊 Abrir Historial</button>
+        <button class="btn btn-action" onclick="openHistory()" title="Actualizar y abrir historial ejecutivo en Excel (.xlsx)">📊 Abrir Historial</button>
       </div>
     </div>
 
@@ -1582,42 +1582,67 @@
       return headers;
     }
 
-    function openHistory() {
-      fetch("/api/open-history", {
-        method: "POST",
-        headers: getCsrfHeaders()
-      })
-        .then(r => r.json())
-        .then(d => alert(d.msg))
-        .catch(() => alert("Abriendo historial de operaciones..."));
+    async function refreshCsrfToken() {
+      const resp = await fetch("/", { cache: "no-store" });
+      if (!resp.ok) return null;
+      const html = await resp.text();
+      const match = html.match(/<meta\s+name=["']csrf-token["']\s+content=["']([^"']+)["']/i);
+      if (!match) return null;
+      const tokenEl = document.querySelector('meta[name="csrf-token"]');
+      if (tokenEl) tokenEl.content = match[1];
+      return match[1];
     }
 
-    function triggerAgentRun() {
-      if (currentAgent) {
-        fetch("/api/run-agent", {
-          method: "POST",
-          headers: getCsrfHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ agent: currentAgent.id })
-        })
-        .then(r => r.json())
-        .then(d => alert(d.msg))
-        .catch(() => alert(`Comando lanzado para ${currentAgent.name}`));
+    async function postWithCsrf(url, payload) {
+      const sendReq = () => fetch(url, {
+        method: "POST",
+        headers: getCsrfHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(payload || {})
+      });
+      let resp = await sendReq();
+      if (resp.status === 403) {
+        const fresh = await refreshCsrfToken();
+        if (fresh) {
+          resp = await sendReq();
+        }
+      }
+      return resp;
+    }
+
+    async function openHistory() {
+      try {
+        const r = await postWithCsrf("/api/open-history", {});
+        const d = await r.json();
+        if (!d.ok && d.download_url) {
+          alert((d.msg || "No se pudo abrir localmente.") + "\nSe descargará el archivo Excel.");
+          window.location.href = d.download_url;
+          return;
+        }
+        alert(d.msg || "Historial Excel procesado.");
+      } catch (err) {
+        alert("Error exportando a Excel: " + (err && err.message ? err.message : "Conexión rechazada"));
       }
     }
 
-    function toggleAutonomous() {
-      fetch("/api/toggle-autonomous", {
-        method: "POST",
-        headers: getCsrfHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({})
-      })
-      .then(r => r.json())
-      .then(d => {
+    async function triggerAgentRun() {
+      if (currentAgent) {
+        try {
+          const r = await postWithCsrf("/api/run-agent", { agent: currentAgent.id });
+          const d = await r.json();
+          alert(d.msg);
+        } catch (err) {
+          alert(`Error al ejecutar ${currentAgent.name}: ` + (err && err.message ? err.message : "Error de red"));
+        }
+      }
+    }
+
+    async function toggleAutonomous() {
+      try {
+        await postWithCsrf("/api/toggle-autonomous", {});
         refreshStatus();
-      })
-      .catch(err => {
+      } catch (err) {
         console.error("Error al alternar piloto:", err);
-      });
+      }
     }
 
     function escapeHtml(str) {
