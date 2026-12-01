@@ -30,7 +30,13 @@ TRADER_DIR = os.path.join(BASE_DIR, "trader")
 PORT = 8766
 SESSION_CSRF_TOKEN = secrets.token_hex(24)
 
-from trader.common import get_http_client, load_json_safe
+from trader.common import (
+    get_http_client,
+    is_interactive_desktop,
+    load_json_safe,
+    prepare_excel_action,
+    resolve_safe_xlsx_path,
+)
 from trader.db import TradingDB
 
 read_json_safe = load_json_safe
@@ -544,7 +550,22 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
             self.send_json({"ok": True, "tickers": tickers})
 
         elif url_path == "/api/export-excel":
-            ok_xls, xls_result = _generate_crypto_excel()
+            parsed_url = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            req_file = qs.get("file", [""])[0].strip() if "file" in qs else ""
+            if req_file:
+                try:
+                    resolved = resolve_safe_xlsx_path(TRADER_DIR, req_file)
+                except ValueError as e:
+                    self.send_json({"ok": False, "msg": str(e)}, status=400)
+                    return
+                if resolved:
+                    ok_xls, xls_result = True, resolved
+                else:
+                    ok_xls, xls_result = _generate_crypto_excel()
+            else:
+                ok_xls, xls_result = _generate_crypto_excel()
+
             if ok_xls and xls_result and os.path.exists(xls_result):
                 with open(xls_result, "rb") as fh:
                     content = fh.read()
@@ -552,6 +573,7 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
@@ -606,23 +628,13 @@ class BinanceOfficeHandler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": False, "msg": f"Error al exportar a Excel: {xls_result}"})
                 return
 
-            filename = os.path.basename(xls_result)
-            locked_copy = os.path.abspath(xls_result) != os.path.abspath(default_excel)
-            try:
-                os.startfile(xls_result)
-                msg = (
-                    f"El archivo principal estaba abierto; se generó y abrió copia actualizada: {filename}"
-                    if locked_copy
-                    else f"Archivo Excel actualizado y abierto: {filename}"
-                )
-                self.send_json({"ok": True, "path": filename, "download_url": "/api/export-excel", "msg": msg})
-            except Exception as e:
-                self.send_json({
-                    "ok": False,
-                    "path": filename,
-                    "download_url": "/api/export-excel",
-                    "msg": f"Excel generado ({filename}), error al abrir aplicación local: {str(e)}",
-                })
+            payload = prepare_excel_action(
+                xls_result,
+                default_excel,
+                interactive=is_interactive_desktop(),
+                open_fn=getattr(os, "startfile", None),
+            )
+            self.send_json(payload)
 
         else:
             self.send_response(404)
@@ -667,6 +679,9 @@ def start_server(httpd=None):
 
 
 def launch_window():
+    if not is_interactive_desktop():
+        print(f"[INFO] Entorno aislado/sin escritorio interactivo: abre http://127.0.0.1:{PORT} en tu navegador.")
+        return
     time.sleep(1.2)
     url = f"http://127.0.0.1:{PORT}"
     browser_paths = [

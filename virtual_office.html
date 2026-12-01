@@ -1609,18 +1609,75 @@
       return resp;
     }
 
+    function showExcelToast(msg, variant, downloadUrl, downloadFilename) {
+      let t = document.getElementById("excel-toast");
+      if (!t) {
+        t = document.createElement("div");
+        t.id = "excel-toast";
+        t.style.cssText = "position:fixed; bottom:24px; right:24px; max-width:440px; background:#0f172a; color:#f8fafc; padding:12px 16px; border-radius:10px; font-size:12px; font-weight:600; line-height:1.45; box-shadow:0 12px 28px rgba(0,0,0,0.75); z-index:9999; display:flex; align-items:center; gap:10px;";
+        document.body.appendChild(t);
+      }
+      const borderColor = variant === "error" ? "#f6465d" : (variant === "warn" ? "#F0B90B" : "#0ecb81");
+      t.style.border = `1px solid ${borderColor}`;
+      t.innerHTML = "";
+
+      const span = document.createElement("span");
+      span.style.flex = "1";
+      span.innerText = msg;
+      t.appendChild(span);
+
+      if (downloadUrl) {
+        const a = document.createElement("a");
+        a.href = downloadUrl;
+        if (downloadFilename) a.download = downloadFilename;
+        a.innerText = "Descargar (.xlsx)";
+        a.style.cssText = "color:#0b0e14; background:#F0B90B; padding:5px 10px; border-radius:6px; text-decoration:none; font-weight:800; white-space:nowrap;";
+        t.appendChild(a);
+      }
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.innerText = "x";
+      closeBtn.style.cssText = "background:transparent; border:none; color:#94a3b8; cursor:pointer; font-size:14px; font-weight:700; padding:0 4px;";
+      closeBtn.onclick = () => { t.style.display = "none"; };
+      t.appendChild(closeBtn);
+
+      t.style.display = "flex";
+      clearTimeout(window.__excelToastTimer);
+      window.__excelToastTimer = setTimeout(() => { t.style.display = "none"; }, 8000);
+    }
+
+    function triggerExcelDownload(url, filename) {
+      const link = document.createElement("a");
+      link.href = url;
+      if (filename) link.download = filename;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+
     async function openHistory() {
       try {
         const r = await postWithCsrf("/api/open-history", {});
         const d = await r.json();
-        if (!d.ok && d.download_url) {
-          alert((d.msg || "No se pudo abrir localmente.") + "\nSe descargará el archivo Excel.");
-          window.location.href = d.download_url;
+        if (d.download_url && (!d.ok || d.opened_locally === false)) {
+          triggerExcelDownload(d.download_url, d.path);
+          showExcelToast(
+            d.msg || "Historial Excel listo para descargar.",
+            d.ok ? "ok" : "warn",
+            d.download_url,
+            d.path
+          );
           return;
         }
-        alert(d.msg || "Historial Excel procesado.");
+        if (!d.ok) {
+          showExcelToast(d.msg || "No se pudo generar el historial Excel.", "error");
+          return;
+        }
+        showExcelToast(d.msg || "Historial Excel actualizado y abierto.", "ok", d.download_url, d.path);
       } catch (err) {
-        alert("Error exportando a Excel: " + (err && err.message ? err.message : "Conexión rechazada"));
+        showExcelToast("Error exportando a Excel: " + (err && err.message ? err.message : "Conexión rechazada"), "error");
       }
     }
 

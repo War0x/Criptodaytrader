@@ -292,3 +292,110 @@ def save_workbook_atomic(wb: Any, output_path: Union[str, os.PathLike]) -> str:
             except OSError:
                 pass
         raise
+
+
+def get_windows_desktop_info() -> Tuple[Optional[str], Optional[str]]:
+    """Return (WindowStation, Desktop) names for the calling thread on Windows, or (None, None)."""
+    if os.name != "nt":
+        return None, None
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        uoi_name = 2
+
+        def _query_name(handle: Any) -> Optional[str]:
+            if not handle:
+                return None
+            buf = ctypes.create_unicode_buffer(256)
+            needed = ctypes.wintypes.DWORD()
+            ok = user32.GetUserObjectInformationW(handle, uoi_name, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+            return buf.value if ok and buf.value else None
+
+        winsta = _query_name(user32.GetProcessWindowStation())
+        desktop = _query_name(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()))
+        return winsta, desktop
+    except Exception:
+        return None, None
+
+
+def is_interactive_desktop() -> bool:
+    """Return True only when the current process runs on an interactive GUI desktop."""
+    if os.name == "nt":
+        winsta, desktop = get_windows_desktop_info()
+        return bool(winsta and desktop and winsta.lower() == "winsta0" and desktop.lower() == "default")
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def resolve_safe_xlsx_path(base_dir: Union[str, os.PathLike], requested_name: str) -> Optional[str]:
+    """Validate an .xlsx basename inside base_dir without path traversal; return path if it exists."""
+    name = (requested_name or "").strip()
+    if (
+        not name
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or name != os.path.basename(name)
+        or not name.lower().endswith(".xlsx")
+    ):
+        raise ValueError("Nombre de archivo Excel invalido.")
+    root = os.path.realpath(os.fspath(base_dir))
+    candidate = os.path.realpath(os.path.join(root, name))
+    if os.path.dirname(candidate) != root:
+        raise ValueError("Ruta de archivo Excel fuera del directorio permitido.")
+    return candidate if os.path.isfile(candidate) else None
+
+
+def prepare_excel_action(
+    xls_result: str,
+    default_excel: str,
+    interactive: bool,
+    open_fn: Any = None,
+) -> Dict[str, Any]:
+    """Execute os.startfile only on interactive desktops; otherwise instruct the browser to download."""
+    filename = os.path.basename(xls_result)
+    download_url = f"/api/export-excel?file={urllib.parse.quote(filename)}"
+    locked_copy = os.path.abspath(xls_result) != os.path.abspath(default_excel)
+
+    if not interactive:
+        return {
+            "ok": True,
+            "opened_locally": False,
+            "path": filename,
+            "download_url": download_url,
+            "msg": f"Historial Excel actualizado ({filename}). Descargando archivo en tu navegador...",
+        }
+
+    if open_fn is None:
+        return {
+            "ok": False,
+            "opened_locally": False,
+            "path": filename,
+            "download_url": download_url,
+            "msg": f"Excel generado ({filename}), apertura local no disponible; descargando copia...",
+        }
+
+    try:
+        open_fn(xls_result)
+        msg = (
+            f"El archivo principal estaba abierto; se genero y abrio copia actualizada: {filename}"
+            if locked_copy
+            else f"Archivo Excel actualizado y abierto: {filename}"
+        )
+        return {
+            "ok": True,
+            "opened_locally": True,
+            "path": filename,
+            "download_url": download_url,
+            "msg": msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "opened_locally": False,
+            "path": filename,
+            "download_url": download_url,
+            "msg": f"Excel generado ({filename}), error al abrir aplicacion local: {str(exc)}",
+        }
